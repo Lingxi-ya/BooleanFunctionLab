@@ -1,5 +1,6 @@
 """Independent reference checks for the C++ command-line engine."""
 
+from collections import Counter
 import json
 import random
 import subprocess
@@ -91,6 +92,81 @@ class CoreTests(unittest.TestCase):
         data = json.loads(done.stdout)
         self.assertEqual(done.returncode == 0, data["ok"], done.stderr)
         return data
+
+    def test_structure_against_direct_enumeration(self):
+        # Exhaust all 2-variable functions, then check a 3-variable majority.
+        for bits in [f"{v:04b}" for v in range(16)] + ["00010111", "01101001"]:
+            n = len(bits).bit_length() - 1
+            truth = list(map(int, bits))
+            data = self.run_core(bits, "anf_terms,essential,symmetric,self_dual")
+            r = {item["id"]: item for item in data["results"]}
+            used = [f"x{i}" for i in range(1, n+1)
+                    if any(bit != truth[x ^ (1 << (n-i))] for x, bit in enumerate(truth))]
+            symmetric = all(len({b for x, b in enumerate(truth) if x.bit_count() == k}) == 1
+                            for k in range(n+1))
+            dual = all(b != truth[-x-1] for x, b in enumerate(truth))
+            self.assertEqual(int(r["essential"]["value"]), len(used))
+            self.assertEqual(r["essential"]["detail"], "，".join(used) or "常数函数")
+            self.assertEqual(r["symmetric"]["value"] == "满足", symmetric)
+            self.assertEqual(r["self_dual"]["value"] == "满足", dual)
+            self.assertEqual(int(r["anf_terms"]["value"]), sum(anf_coefficients(truth)))
+
+    def test_large_structure_and_limits(self):
+        data = self.run_core("n=24; x1 + x24 + x1 + 1", "balance,degree,anf_terms,essential,self_dual,nonlinearity")
+        self.assertTrue(data["ok"], data)
+        r = {item["id"]: item for item in data["results"]}
+        self.assertEqual(r["essential"]["detail"], "x24")
+        self.assertEqual(r["anf_terms"]["detail"], "0 次 1 项，1 次 1 项")
+        self.assertEqual(r["degree"]["value"], "1")
+        self.assertEqual(r["self_dual"]["value"], "满足")
+        self.assertEqual(r["balance"]["value"], "满足")
+        self.assertEqual(r["nonlinearity"]["value"], "0")
+        self.assertEqual([Path(p).name for p in data["files"]], ["Truth_table.txt"])
+        truth = Path(data["files"][0]).read_text(encoding="utf-8")
+        self.assertEqual(truth, "10" * (1 << 23) + "\n")
+        again = self.run_core(truth, "essential")
+        self.assertEqual(again["results"][0]["detail"], "x24")
+        self.assertFalse(self.run_core("n=27; x1", "degree")["ok"])
+        self.assertTrue(self.run_core("n=21; x1", "ea")["ok"])
+
+    def test_nontrivial_ea_against_matrix_product(self):
+        rng = random.Random(41017)
+        for n in (3, 5, 7):
+            size = 1 << n
+            truth = [rng.randrange(2) for _ in range(size)]
+            rows = [(1 << i) | rng.randrange(1 << i) for i in range(n)]
+            rng.shuffle(rows)
+            alpha, beta = rng.randrange(size), rng.randrange(size)
+            bits = lambda x: format(x, f"0{n}b")
+            expected = []
+            for x in range(size):
+                y = alpha
+                for flag, row in zip(bits(x), rows):
+                    if flag == "1":
+                        y ^= row
+                expected.append(truth[y] ^ parity(x & beta) ^ 1)
+            result = self.run_core("".join(map(str, truth)), "ea,degree,walsh_dist,autocorr_dist,balance",
+                more=("--ea-rows", ",".join(map(bits, rows)), "--ea-alpha", bits(alpha),
+                      "--ea-beta", bits(beta), "--ea-epsilon", "1"))
+            items = {item["id"]: item for item in result["transformedResults"]}
+            self.assertEqual(items["degree"]["value"], str(degree(expected)))
+            self.assertEqual(items["balance"]["value"] == "满足", 2 * sum(expected) == size)
+            for key, values in [("walsh_dist", walsh(expected)), ("autocorr_dist", correlation(expected, expected))]:
+                self.assertEqual({x["value"]: x["count"] for x in items[key]["counts"]}, dict(Counter(values)))
+
+    def test_large_immunity_status(self):
+        for expr, ai, fai in [("0", "0", "不适用"), ("1", "0", "0"), ("x1+x2", "1", "1"),
+                              ("x2*x3", "超出范围", "超出范围")]:
+            data = self.run_core("n=13; " + expr, "ai,fai")
+            self.assertEqual([r["value"] for r in data["results"]], [ai, fai])
+
+    def test_large_term_list_and_inferred_indices(self):
+        data = self.run_core("x1*x1⊕x1⊕1⊕1⊕" * 25000 + "x21⊕1", "degree,essential,anf_terms")
+        self.assertEqual(data["inputs"][0]["n"], 21)
+        self.assertEqual(data["results"][1]["detail"], "x21")
+        self.assertEqual(data["results"][2]["value"], "2")
+        self.assertFalse(self.run_core("x27", "degree")["ok"])
+        self.assertFalse(self.run_core("n=26; x99999", "degree")["ok"])
 
     def test_binary_hex_anf_and_outputs(self):
         binary = self.run_core(" 0 0\n0 1\t", "balance,degree,nonlinearity")

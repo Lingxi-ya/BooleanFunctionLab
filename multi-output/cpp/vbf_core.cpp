@@ -1,12 +1,14 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -17,12 +19,21 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
 using U = std::uint32_t;
 using Count = std::uint64_t;
+constexpr int max_bits = 26;
+static int spectrum_limit(int n) { return n <= 22 ? 34 : 30; }
+constexpr int text_anf_bits = 16;
+
+static void check_dimensions(int n, int m) {
+    if (n < 1 || n > max_bits || m < 1 || m > n)
+        throw std::runtime_error("输入要求 1≤m≤n≤" + std::to_string(max_bits) + "。");
+}
 
 static std::string utf8(const std::wstring& wide) {
     if (wide.empty()) return {};
@@ -50,12 +61,15 @@ static int positive_int(const std::string& raw, const char* name) {
     if (v < 1 || v > 1000000) throw std::runtime_error(std::string(name) + " 超出范围。");
     return int(v);
 }
-static std::string read_file(const fs::path& path) {
+static std::ifstream open_table(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("无法读取输入文件。");
-    std::string text((std::istreambuf_iterator<char>(in)), {});
-    if (text.size() >= 3 && (unsigned char)text[0] == 0xef && (unsigned char)text[1] == 0xbb && (unsigned char)text[2] == 0xbf) text.erase(0, 3);
-    return text;
+    char prefix[3]{};
+    in.read(prefix, 3);
+    if (in.gcount() != 3 || std::string_view(prefix, 3) != "\xEF\xBB\xBF") {
+        in.clear(); in.seekg(0);
+    }
+    return in;
 }
 static void write_file(const fs::path& path, const std::string& text) {
     std::ofstream out(path, std::ios::binary);
@@ -84,32 +98,32 @@ struct Function {
         return true;
     }
 };
-static std::vector<std::string> tokenize(const std::string& text) {
-    std::string normalized = text;
-    for (char& c : normalized) if (c == ',' || c == ';' || c == '|' || c == '\r' || c == '\n' || c == '\t') c = ' ';
-    std::istringstream in(normalized);
-    std::vector<std::string> tokens;
-    for (std::string s; in >> s;) tokens.push_back(s);
-    return tokens;
+// One output word holds the coefficients of all coordinates at a monomial.
+static void word_mobius(std::vector<U>& values) {
+    for (size_t step = 1; step < values.size(); step *= 2)
+        for (size_t base = 0; base < values.size(); base += 2*step)
+            for (size_t j = 0; j < step; ++j)
+                values[base+step+j] ^= values[base+j];
 }
-static std::vector<std::uint8_t> mobius(std::vector<std::uint8_t> a, int n);
 static std::string compact_anf_line(const std::string& line) {
     std::string compact;
     for (unsigned char c : line) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact += char(c);
     return compact;
 }
 static bool looks_like_anf(const fs::path& path) {
-    std::istringstream input(read_file(path));
-    for (std::string line; std::getline(input, line);) {
-        std::string clean = compact_anf_line(line);
-        if (clean.empty() || clean.rfind("n=", 0) == 0) continue;
-        return clean.size() > 2 && (clean[0] == 'f' || clean[0] == 'F') &&
-            std::isdigit((unsigned char)clean[1]) && clean.find('=') != std::string::npos;
-    }
-    return false;
+    auto in = open_table(path);
+    in >> std::ws;
+    if (in.peek() == 'n') { in.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); in >> std::ws; }
+    const int first = in.get();
+    if (first != 'f' && first != 'F') return false;
+    in >> std::ws;
+    if (!std::isdigit(in.peek())) return false;
+    while (std::isdigit(in.peek())) in.get();
+    in >> std::ws;
+    return in.peek() == '=';
 }
 static Function load_anf_function(const fs::path& path, int n_arg, int m_arg) {
-    std::istringstream input(read_file(path));
+    auto input = open_table(path);
     std::string line, header;
     while (std::getline(input, line)) {
         header = compact_anf_line(line);
@@ -123,8 +137,7 @@ static Function load_anf_function(const fs::path& path, int n_arg, int m_arg) {
     if (!m_text.empty() && m_text.back() == ';') m_text.pop_back();
     int n = positive_int(header.substr(2, semicolon - 2), "n");
     int m = positive_int(m_text, "m");
-    if (n < 1 || n > 12 || m < 1 || m > std::min(n, 8))
-        throw std::runtime_error("ANF 要求 1≤n≤12、1≤m≤min(n,8)。");
+    check_dimensions(n, m);
     if ((n_arg && n_arg != n) || (m_arg && m_arg != m))
         throw std::runtime_error("界面中的 n、m 与 ANF 文件首行声明不一致。");
     const size_t count = size_t(1) << n;
@@ -145,14 +158,14 @@ static Function load_anf_function(const fs::path& path, int n_arg, int m_arg) {
         const std::string xor_sign = "\xE2\x8A\x95";
         for (size_t at = 0; (at = expr.find(xor_sign, at)) != std::string::npos;) expr.replace(at, xor_sign.size(), "+");
         if (expr.empty()) throw std::runtime_error("ANF 的 f" + std::to_string(index) + " 表达式为空。");
-        std::vector<std::uint8_t> coefficients(count, 0);
+        const U coordinate_bit = U(1) << (m-index);
         size_t start = 0;
         while (start < expr.size()) {
             size_t end = expr.find('+', start);
             if (end == std::string::npos) end = expr.size();
             if (end == start) throw std::runtime_error("ANF 的 f" + std::to_string(index) + " 出现空项或连续加号。");
             std::string term = expr.substr(start, end - start);
-            if (term == "1") coefficients[0] ^= 1;
+            if (term == "1") f.truth[0] ^= coordinate_bit;
             else if (term != "0") {
                 U mask = 0;
                 size_t cursor = 0;
@@ -169,107 +182,141 @@ static Function load_anf_function(const fs::path& path, int n_arg, int m_arg) {
                         if (cursor == term.size()) throw std::runtime_error("ANF 单项式末尾不能是乘号。");
                     }
                 }
-                coefficients[mask] ^= 1;
+                f.truth[mask] ^= coordinate_bit;
             }
             if (end == expr.size()) break;
             start = end + 1;
             if (start == expr.size()) throw std::runtime_error("ANF 表达式不能以加号结尾。");
         }
-        auto coordinate = mobius(std::move(coefficients), n);
-        for (size_t x = 0; x < count; ++x) f.truth[x] |= U(coordinate[x]) << (m - index);
     }
     for (int i = 0; i < m; ++i) if (!seen[i]) throw std::runtime_error("ANF 缺少坐标函数 f" + std::to_string(i + 1) + "。");
+    word_mobius(f.truth);
     return f;
+}
+static int digit_value(unsigned char c) {
+    return c >= '0' && c <= '9' ? c-'0' : c >= 'A' && c <= 'F' ? c-'A'+10 :
+           c >= 'a' && c <= 'f' ? c-'a'+10 : -1;
+}
+static bool separator(unsigned char c) {
+    return std::isspace(c) || c == ',' || c == ';' || c == '|';
 }
 static Function load_function(const fs::path& path, int n_arg, int m_arg, const std::string& radix) {
     if (radix != "bin" && radix != "hex") throw std::runtime_error("输入进制必须为 bin 或 hex。");
-    auto tokens = tokenize(read_file(path));
-    if (tokens.empty()) throw std::runtime_error("输入文件为空。");
-    int width = radix == "hex" ? (m_arg + 3) / 4 : m_arg;
-    if (m_arg == 0) {
-        std::string first = tokens.front();
-        if (first.rfind("0x", 0) == 0 || first.rfind("0X", 0) == 0) first.erase(0, 2);
-        width = int(first.size());
-        m_arg = radix == "hex" ? 4 * width : width;
+    auto in = open_table(path);
+    in >> std::ws;
+    const bool hex = radix == "hex";
+    // The legacy normalized binary file includes a dimension header.
+    if (in.peek() == 'n') {
+        std::string header;
+        std::getline(in,header);
+        header = compact_anf_line(header);
+        const auto sep = header.find(";m=");
+        if (sep == std::string::npos || !header.starts_with("n="))
+            throw std::runtime_error("真值表首行维数声明无效。");
+        int n = positive_int(header.substr(2,sep-2),"n");
+        int m = positive_int(header.substr(sep+3),"m");
+        check_dimensions(n,m);
+        if ((n_arg && n_arg != n) || (m_arg && m_arg != m))
+            throw std::runtime_error("指定 n、m 与真值表首行不一致。");
+        n_arg=n; m_arg=m;
     }
-    if (m_arg < 1 || m_arg > 8) throw std::runtime_error("输出位数 m 须在 1 到 8 之间。");
-    width = radix == "hex" ? (m_arg + 3) / 4 : m_arg;
-    if (tokens.size() == 1) {
-        std::string only = tokens.front();
-        if (only.rfind("0x", 0) == 0 || only.rfind("0X", 0) == 0) only.erase(0, 2);
-        if (only.size() > size_t(width) && only.size() % size_t(width) == 0) {
-            tokens.clear();
-            for (size_t pos = 0; pos < only.size(); pos += width) tokens.push_back(only.substr(pos, width));
-        }
+    if (n_arg > max_bits || m_arg > max_bits) throw std::runtime_error("输入位数或输出位数超出范围。");
+    if (!m_arg) {
+        while (in.peek()!=EOF && separator((unsigned char)in.peek())) in.get();
+        const auto pos = in.tellg();
+        std::string first;
+        while (in.peek()!=EOF && !separator((unsigned char)in.peek()) && first.size() <= max_bits+2)
+            first += char(in.get());
+        if (hex && (first.starts_with("0x") || first.starts_with("0X"))) first.erase(0,2);
+        m_arg = int(first.size()) * (hex ? 4 : 1);
+        if (m_arg < 1 || m_arg > max_bits) throw std::runtime_error("无法推断输出位数，请指定 m。");
+        in.clear(); in.seekg(pos);
     }
-    if (tokens.size() < 2 || !std::has_single_bit(tokens.size())) throw std::runtime_error("输出词数须为 2^n，且至少为 2。");
-    int n = int(std::bit_width(tokens.size()) - 1);
-    if (n_arg && n_arg != n) throw std::runtime_error("输入词数与指定 n 不一致。");
-    if (n > 12) throw std::runtime_error("当前精确分析支持 n≤12。");
-    if (m_arg > n) throw std::runtime_error("当前版本要求 m≤n。");
-    Function f{n, m_arg, {}, path};
-    f.truth.reserve(tokens.size());
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        std::string token = tokens[i];
-        if (radix == "hex" && (token.rfind("0x", 0) == 0 || token.rfind("0X", 0) == 0)) token.erase(0, 2);
-        if (token.size() != size_t(width)) throw std::runtime_error("第 " + std::to_string(i + 1) + " 个输出词宽度不等于指定 m。");
-        U value = 0;
-        for (char c : token) {
-            int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            if (digit < 0 || digit >= (radix == "bin" ? 2 : 16)) throw std::runtime_error("第 " + std::to_string(i + 1) + " 个输出词含非法字符。");
-            value = value * (radix == "bin" ? 2 : 16) + U(digit);
-        }
-        if (value >= (U(1) << m_arg)) throw std::runtime_error("输出词的值超过 m 位范围。");
+    const int width = hex ? (m_arg+3)/4 : m_arg;
+    const U limit = U(1) << (n_arg ? n_arg : max_bits);
+    Function f{0,m_arg,{},path};
+    if (n_arg) f.truth.reserve(limit);
+    const U max_value = U(1) << m_arg;
+    U value = 0;
+    int digits = 0;
+    bool prefix = false, separated = false;
+    size_t token_start = 0;
+    auto finish_word = [&] {
+        if (value >= max_value) throw std::runtime_error("输出词的值超过 m 位范围。");
+        if (f.truth.size() >= limit) throw std::runtime_error("输出词数超出输入位数允许范围。");
         f.truth.push_back(value);
+        value = 0; digits = 0;
+    };
+    auto finish_token = [&] {
+        if (!digits && !prefix) return;
+        if (digits != width || (separated && token_start != f.truth.size()))
+            throw std::runtime_error("第 " + std::to_string(f.truth.size()+1) + " 个输出词宽度不等于指定 m。");
+        finish_word();
+        prefix = false;
+        separated = true;
+    };
+    std::vector<char> block(1<<18);
+    while (in.read(block.data(), std::streamsize(block.size())) || in.gcount()) {
+        for (std::streamsize i=0; i<in.gcount(); ++i) {
+            unsigned char c = (unsigned char)block[size_t(i)];
+            if (separator(c)) { finish_token(); continue; }
+            if (separated && !digits && !prefix) {
+                if (token_start == 0 && f.truth.size() > 1)
+                    throw std::runtime_error("请统一使用逐词或连续定宽格式。");
+                token_start = f.truth.size();
+            }
+            if (hex && !prefix && digits == 1 && !value && token_start == f.truth.size() &&
+                (c=='x' || c=='X')) { digits = 0; prefix = true; continue; }
+            int d = digit_value(c);
+            if (d<0 || d >= (hex?16:2)) throw std::runtime_error("第 " + std::to_string(f.truth.size()+1) + " 个输出词含非法字符。");
+            if (digits == width) {
+                if (separated) throw std::runtime_error("输出词宽度不等于指定 m。");
+                finish_word();
+            }
+            value = (value << (hex?4:1)) | U(d);
+            ++digits;
+        }
     }
+    if (in.bad()) throw std::runtime_error("读取真值表时发生错误。");
+    finish_token();
+    if (f.truth.size()<2 || !std::has_single_bit(f.truth.size())) throw std::runtime_error("输出词数须为 2^n，且至少为 2。");
+    f.n = int(std::bit_width(f.truth.size())-1);
+    if (n_arg && n_arg!=f.n) throw std::runtime_error("输入词数与指定 n 不一致。");
+    check_dimensions(f.n,m_arg);
     return f;
 }
 static Function load_transposed_function(const fs::path& path, int n, int m, const std::string& radix) {
-    if (n < 1 || n > 12 || m < 1 || m > std::min(n, 8))
-        throw std::runtime_error("转置输入要求 1≤n≤12、1≤m≤min(n,8)。");
+    check_dimensions(n, m);
     if (radix != "bin" && radix != "hex") throw std::runtime_error("输入进制必须为 bin 或 hex。");
     const size_t count = size_t(1) << n;
-    std::istringstream input(read_file(path));
-    std::vector<std::string> rows;
-    for (std::string line; std::getline(input, line);) {
-        std::string compact;
-        for (char c : line) {
-            if (c == ' ' || c == '\t' || c == '\r' || c == ',' || c == ';' || c == '|') continue;
-            compact += c;
-        }
-        if (compact.empty()) continue;
-        if (compact.size() >= 2 && compact[0] == '0' &&
-            ((radix == "bin" && (compact[1] == 'b' || compact[1] == 'B')) ||
-             (radix == "hex" && (compact[1] == 'x' || compact[1] == 'X')))) compact.erase(0, 2);
-        rows.push_back(std::move(compact));
-    }
-    if (rows.size() != size_t(m))
-        throw std::runtime_error("转置真值表须有恰好 m=" + std::to_string(m) + " 个非空坐标行，实际为 " + std::to_string(rows.size()) + " 行。");
+    auto input = open_table(path);
     Function f{n, m, std::vector<U>(count, 0), path};
-    for (size_t row = 0; row < rows.size(); ++row) {
-        std::string bits;
-        if (radix == "bin") {
-            if (rows[row].size() != count)
-                throw std::runtime_error("转置真值表第 " + std::to_string(row + 1) + " 行须有 " + std::to_string(count) + " 个二进制位。");
-            bits = rows[row];
-            if (bits.find_first_not_of("01") != std::string::npos)
-                throw std::runtime_error("转置真值表第 " + std::to_string(row + 1) + " 行含非法二进制字符。");
-        } else {
-            const size_t digits = (count + 3) / 4;
-            if (rows[row].size() != digits)
-                throw std::runtime_error("转置真值表第 " + std::to_string(row + 1) + " 行须有 " + std::to_string(digits) + " 个十六进制位。");
-            for (char c : rows[row]) {
-                int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-                if (digit < 0) throw std::runtime_error("转置真值表第 " + std::to_string(row + 1) + " 行含非法十六进制字符。");
-                bits += bits_fixed(U(digit), 4);
-            }
-            const size_t padding = digits * 4 - count;
-            if (bits.find('1') < padding)
-                throw std::runtime_error("转置真值表第 " + std::to_string(row + 1) + " 行的高位填充必须为 0。");
-            bits.erase(0, padding);
+    const bool hex = radix=="hex";
+    const size_t length = hex ? (count+3)/4 : count;
+    int row=0;
+    for (std::string line; std::getline(input,line);) {
+        line.erase(std::remove_if(line.begin(),line.end(),separator),line.end());
+        if (line.empty()) continue;
+        ++row;
+        if (row>m) break;
+        std::string_view digits(line);
+        if (hex ? (digits.starts_with("0x") || digits.starts_with("0X")) :
+                  (digits.starts_with("0b") || digits.starts_with("0B"))) digits.remove_prefix(2);
+        const auto label = "转置真值表第 " + std::to_string(row) + " 行";
+        if (digits.size()!=length)
+            throw std::runtime_error(label + "须有 " + std::to_string(length) + (hex?" 个十六进制位。":" 个二进制位。"));
+        size_t x = 0;
+        for (unsigned char c : digits) {
+            const int d = digit_value(c);
+            if (d<0 || d >= (hex?16:2))
+                throw std::runtime_error(label + (hex?"含非法十六进制字符。":"含非法二进制字符。"));
+            if (hex && count==2 && d>=4) throw std::runtime_error(label+"的高位填充必须为 0。");
+            for (int bit = hex ? (count==2?1:3) : 0; bit>=0; --bit)
+                f.truth[x++] |= U((d>>bit)&1) << (m-row);
         }
-        for (size_t x = 0; x < count; ++x) f.truth[x] |= U(bits[x] - '0') << (m - 1 - row);
     }
+    if (input.bad()) throw std::runtime_error("读取转置真值表失败。");
+    if (row!=m) throw std::runtime_error("转置真值表须有恰好 m=" + std::to_string(m) + " 个非空坐标行。");
     return f;
 }
 static int parity(U v) { return std::popcount(v) & 1; }
@@ -277,11 +324,6 @@ static std::vector<std::uint8_t> component(const Function& f, U b) {
     std::vector<std::uint8_t> out(f.truth.size());
     for (size_t x = 0; x < out.size(); ++x) out[x] = std::uint8_t(parity(b & f.truth[x]));
     return out;
-}
-static std::vector<std::uint8_t> mobius(std::vector<std::uint8_t> a, int n) {
-    const size_t N = a.size();
-    for (int bit = 0; bit < n; ++bit) for (size_t mask = 0; mask < N; ++mask) if (mask & (size_t(1) << bit)) a[mask] ^= a[mask ^ (size_t(1) << bit)];
-    return a;
 }
 static std::vector<std::int32_t> fwht(std::vector<std::int32_t> a) {
     for (size_t len = 1; len < a.size(); len <<= 1) for (size_t i = 0; i < a.size(); i += 2 * len)
@@ -291,7 +333,7 @@ static std::vector<std::int32_t> fwht(std::vector<std::int32_t> a) {
 struct Session {
     const Function& f;
     std::unordered_map<U, std::vector<std::int32_t>> walsh_cache;
-    std::unordered_map<U, std::vector<std::uint8_t>> anf_cache;
+    std::vector<U> coefficients;
     explicit Session(const Function& source) : f(source) {}
     const std::vector<std::int32_t>& walsh(U b) {
         auto it = walsh_cache.find(b);
@@ -300,10 +342,62 @@ struct Session {
         for (size_t x = 0; x < signs.size(); ++x) signs[x] = parity(b & f.truth[x]) ? -1 : 1;
         return walsh_cache.emplace(b, fwht(std::move(signs))).first->second;
     }
-    const std::vector<std::uint8_t>& anf(U b) {
-        auto it = anf_cache.find(b);
-        if (it != anf_cache.end()) return it->second;
-        return anf_cache.emplace(b, mobius(component(f, b), f.n)).first->second;
+    const std::vector<U>& anf_words() {
+        if (coefficients.empty()) {
+            coefficients = f.truth;
+            word_mobius(coefficients);
+        }
+        return coefficients;
+    }
+    std::vector<std::uint8_t> anf(U b) {
+        const auto& words = anf_words();
+        std::vector<std::uint8_t> a(words.size());
+        for (size_t i = 0; i < a.size(); ++i) a[i] = uint8_t(parity(words[i] & b));
+        return a;
+    }
+};
+// The minimum degree reaches d exactly when the coefficient words of
+// monomials of degree >= d first span the full output space. A dependent
+// coordinate family has a zero component (represented by degree -1).
+struct WordSpan {
+    std::array<U, max_bits> pivots{};
+    int rank = 0;
+    void insert(U v) {
+        while (v) {
+            const int j = int(std::bit_width(v)) - 1;
+            if (pivots[j]) v ^= pivots[j];
+            else { pivots[j] = v; ++rank; break; }
+        }
+    }
+};
+struct DegreeProfile {
+    std::array<int, max_bits> coordinates;
+    int minimum = -1;
+    int maximum = -1;
+    U max_bit = 1;
+    explicit DegreeProfile(Session& session) {
+        const auto& a = session.anf_words();
+        const auto& f = session.f;
+        std::array<WordSpan, max_bits+1> layers{};
+        std::array<U, max_bits+1> present{};
+        for (U x = 0; x < a.size(); ++x) if (a[x]) {
+            const int d = std::popcount(x);
+            present[d] |= a[x];
+            if (layers[d].rank < f.m) layers[d].insert(a[x]);
+        }
+        coordinates.fill(-1);
+        WordSpan all;
+        for (int d = f.n; d >= 0; --d) {
+            if (present[d] && maximum < 0) {
+                maximum = d;
+                max_bit = U(1) << std::countr_zero(present[d]);
+            }
+            for (int j = 0; j < f.m; ++j) {
+                if ((present[d] & (U(1) << j)) && coordinates[j] < 0) coordinates[j] = d;
+                if (minimum < 0) all.insert(layers[d].pivots[j]);
+            }
+            if (minimum < 0 && all.rank == f.m) minimum = d;
+        }
     }
 };
 static int degree(const std::vector<std::uint8_t>& anf) {
@@ -327,8 +421,8 @@ static std::string anf_text(const std::vector<std::uint8_t>& anf, int n) {
     for (size_t i = 0; i < terms.size(); ++i) { if (i) out += " + "; out += terms[i]; }
     return out;
 }
-static std::vector<Count> output_histogram(const Function& f) {
-    std::vector<Count> counts(size_t(1) << f.m, 0);
+static std::vector<U> output_histogram(const Function& f) {
+    std::vector<U> counts(size_t(1) << f.m, 0);
     for (U value : f.truth) ++counts[value];
     return counts;
 }
@@ -368,7 +462,7 @@ static std::string decimal(long double v, int places = 6) {
     std::ostringstream s; s << std::fixed << std::setprecision(places) << v; return s.str();
 }
 static std::set<std::string> parse_metrics(const std::string& csv) {
-    const std::set<std::string> valid = {"balance","max_degree","min_degree","ai","nonlinearity","resiliency","bent","almost_optimal","diff_uniformity","diff_probability","diff_deviation","diff_stddev","pn","apn","linearity","linear_bias","linear_probability","ab"};
+    const std::set<std::string> valid = {"balance","image_size","fibers","coordinate_weights","coordinate_degrees","fixed_points","max_degree","min_degree","ai","nonlinearity","resiliency","bent","almost_optimal","diff_uniformity","diff_probability","diff_deviation","diff_stddev","pn","apn","linearity","linear_bias","linear_probability","ab"};
     std::set<std::string> out; std::istringstream stream(csv);
     for (std::string id; std::getline(stream, id, ',');) {
         if (id.empty()) continue;
@@ -387,6 +481,57 @@ struct Summary {
     std::optional<U> diff_a, diff_b;
     std::optional<long double> stddev;
 };
+// Large inputs use aggregate statistics only. Retain one temporary array per
+// worker, never the complete collection of component spectra.
+struct SpectrumStats {
+    int peak = 0;
+    int order = max_bits+1;
+};
+// The first stages act on disjoint contiguous intervals. Complete those
+// stages within a 64 KiB tile before reading the next one on large inputs.
+static void transform_tiles(std::vector<int32_t>& w) {
+    const size_t tile = size_t(1) << 14;
+    auto stages = [&](size_t base, size_t size, size_t first) {
+        for (size_t step = first; step < size; step *= 2)
+            for (size_t i = base; i < base + size; i += 2*step)
+                for (size_t j = 0; j < step; ++j) {
+                    const auto left = w[i+j], right = w[i+j+step];
+                    w[i+j] = left + right;
+                    w[i+j+step] = left - right;
+                }
+    };
+    for (size_t base = 0; base < w.size(); base += tile) stages(base, tile, 1);
+    stages(0, w.size(), tile);
+}
+static SpectrumStats spectrum_stats(const Function& f, bool need_order) {
+    const U end = U(1) << f.m;
+    const U workers = std::min({std::max(1u, std::thread::hardware_concurrency()),
+        U(8), end-1, std::max(U(1), U((size_t(256) << 20) / (4*f.truth.size())))});
+    auto scan = [&](U start) {
+        SpectrumStats part;
+        std::vector<int32_t> w(f.truth.size());
+        for (U b = start; b < end; b += workers) {
+            for (size_t i = 0; i < w.size(); ++i) w[i] = 1 - 2*parity(f.truth[i] & b);
+            if (f.n > 18) transform_tiles(w);
+            else w = fwht(std::move(w));
+            for (U i = 0; i < w.size(); ++i) {
+                part.peak = std::max(part.peak, std::abs(w[i]));
+                if (need_order && part.order && w[i] && std::popcount(i) < part.order)
+                    part.order = std::popcount(i);
+            }
+        }
+        return part;
+    };
+    std::vector<std::future<SpectrumStats>> pending;
+    for (U i = 2; i <= workers; ++i) pending.emplace_back(std::async(std::launch::async, scan, i));
+    auto stats = scan(1);
+    for (auto& future : pending) {
+        const auto other = future.get();
+        stats.peak = std::max(stats.peak, other.peak);
+        stats.order = std::min(stats.order, other.order);
+    }
+    return stats;
+}
 static std::string csv_table(const Function& f, bool differential, Session& session) {
     const U N = U(f.truth.size()), M = U(1) << f.m;
     std::ostringstream out;
@@ -420,6 +565,37 @@ static std::string paths_json(const std::vector<fs::path>& paths) {
 }
 static std::vector<fs::path> export_results(const Function& f, Session& session, const fs::path& base, bool want_ddt, bool want_lat) {
     fs::path dir = new_output_dir(base);
+    if (f.n > text_anf_bits) {
+        // Large results use one fixed-width hexadecimal output word per line.
+        const auto target = dir / L"Truth_table_hex.txt";
+        const auto temp = dir / L"Truth_table_hex.txt.part";
+        try {
+            std::ofstream out(temp, std::ios::binary);
+            if (!out) throw std::runtime_error("无法创建十六进制真值表。");
+            const int width=(f.m+3)/4;
+            std::string block;
+            block.reserve((1<<18)+8);
+            for (U value : f.truth) {
+                for (int digit=width-1; digit>=0; --digit)
+                    block += "0123456789ABCDEF"[(value >> (4*digit)) & 15];
+                block += '\n';
+                if (block.size() >= (1<<18)) {
+                    out.write(block.data(),std::streamsize(block.size()));
+                    if (!out) throw std::runtime_error("写入十六进制真值表失败。");
+                    block.clear();
+                }
+            }
+            out.write(block.data(),std::streamsize(block.size()));
+            out.close();
+            if (!out) throw std::runtime_error("写入十六进制真值表失败。");
+            fs::rename(temp,target);
+        } catch (...) {
+            std::error_code ignored;
+            fs::remove(temp,ignored);
+            throw;
+        }
+        return {target};
+    }
     std::vector<fs::path> paths;
     auto add = [&](const wchar_t* name, const std::string& content) { fs::path p = dir / name; write_file(p, content); paths.push_back(p); };
     std::string truth = "n=" + std::to_string(f.n) + "; m=" + std::to_string(f.m) + "\n";
@@ -458,7 +634,7 @@ int wmain(int argc, wchar_t** argv) {
         if (kind != "auto" && kind != "truth" && kind != "anf") throw std::runtime_error("输入类型无效。");
         auto metrics = parse_metrics(metrics_csv);
         if (kind == "auto") kind = looks_like_anf(input) ? "anf" : "truth";
-        if (kind == "truth" && looks_like_anf(input)) throw std::runtime_error("文件含 ANF 坐标函数，不能按真值表读取。");
+        else if (kind == "truth" && looks_like_anf(input)) throw std::runtime_error("文件含 ANF 坐标函数，不能按真值表读取。");
         const bool effective_transpose = transpose && kind != "anf";
         Function f = kind == "anf" ? load_anf_function(input, n_arg, m_arg) :
             effective_transpose ? load_transposed_function(input, n_arg, m_arg, radix) : load_function(input, n_arg, m_arg, radix);
@@ -468,26 +644,108 @@ int wmain(int argc, wchar_t** argv) {
         std::vector<Result> results;
         Summary summary;
         auto add = [&](const std::string& id, const std::string& title, const std::string& value, const std::string& detail = "") { if (wants(metrics,id)) results.push_back(result(id,title,value,detail)); };
-        if (wants(metrics,"balance")) {
+        if ((want_ddt || want_lat) && std::uint64_t(N)*M > 131072)
+            throw std::runtime_error("完整 DDT/LAT 超过 131072 个单元上限；可只选摘要指标。");
+        const bool extended = f.n > 12 || f.m > 8;
+        const int spectrum_bits = spectrum_limit(f.n);
+        const bool spectrum_ok = f.n + f.m <= spectrum_bits;
+        if (extended) {
+            if (want_ddt || want_lat) throw std::runtime_error("完整表格要求 n≤12 且 m≤8。");
+            static const std::set<std::string> basic = {"balance","image_size","fibers","coordinate_weights","coordinate_degrees","fixed_points","max_degree","min_degree","ai"};
+            static const std::set<std::string> aggregate = {"nonlinearity","resiliency","bent","almost_optimal"};
+            for (auto it = metrics.begin(); it != metrics.end();) {
+                if (basic.contains(*it) || (spectrum_ok && aggregate.contains(*it))) { ++it; continue; }
+                results.push_back(result(*it, *it, "超出范围", aggregate.contains(*it) ?
+                    "全分量频谱统计要求 n+m≤" + std::to_string(spectrum_bits) : "该项要求 n≤12、m≤8"));
+                it = metrics.erase(it);
+            }
+        }
+        if (wants(metrics,"balance") || wants(metrics,"image_size") || wants(metrics,"fibers")) {
             auto hist = output_histogram(f);
-            bool balanced = std::all_of(hist.begin(), hist.end(), [&](Count v) { return v == expected; });
-            add("balance", "平衡性", balanced ? "满足" : "不满足", "每个输出值应出现 " + std::to_string(expected) + " 次；置换=" + (f.permutation() ? "是" : "否"));
+            const auto missing = std::count(hist.begin(), hist.end(), Count(0));
+            const auto [lo, hi] = std::minmax_element(hist.begin(), hist.end());
+            const bool balanced = *lo == expected && *hi == expected;
+            add("balance", "平衡性", balanced ? "满足" : "不满足", "每个输出值应出现 " + std::to_string(expected) + " 次；置换=" + (f.n == f.m && !missing ? "是" : "否"));
+            add("image_size", "像集大小", std::to_string(M - missing), "共 " + std::to_string(M) + " 个可能输出，缺失 " + std::to_string(missing) + " 个");
+            if (wants(metrics,"fibers")) {
+                std::map<Count, Count> spectrum;
+                for (Count size : hist) ++spectrum[size];
+                std::string detail;
+                for (auto [size, count] : spectrum) {
+                    if (!detail.empty()) detail += "，";
+                    detail += std::to_string(size) + " 个原像的输出有 " + std::to_string(count) + " 个";
+                }
+                add("fibers", "原像大小分布", std::to_string(*lo) + " – " + std::to_string(*hi), detail);
+            }
+        }
+        if (wants(metrics,"fixed_points")) {
+            if (f.n != f.m) add("fixed_points", "不动点数", "不适用", "要求输入输出位数相同");
+            else {
+                U count = 0;
+                for (U x = 0; x < N; ++x) if (f.truth[x] == x) ++count;
+                add("fixed_points", "不动点数", std::to_string(count), "满足 F(x) = x 的输入个数");
+            }
+        }
+        if (wants(metrics,"coordinate_weights")) {
+            int balanced = 0;
+            std::string detail;
+            for (int i = 1; i <= f.m; ++i) {
+                const U bit = U(1) << (f.m-i);
+                const auto weight = std::count_if(f.truth.begin(), f.truth.end(), [bit](U y){ return (y & bit) != 0; });
+                if (weight == N/2) ++balanced;
+                if (i > 1) detail += "，";
+                detail += "f" + std::to_string(i) + "=" + std::to_string(weight);
+            }
+            add("coordinate_weights", "坐标汉明重量", std::to_string(balanced) + "/" + std::to_string(f.m) + " 平衡", detail);
+        }
+        std::optional<DegreeProfile> degrees;
+        if (wants(metrics,"coordinate_degrees") || wants(metrics,"max_degree") || wants(metrics,"min_degree") ||
+            (wants(metrics,"ai") && (f.n > 8 || f.m > 6))) degrees.emplace(session);
+        if (wants(metrics,"coordinate_degrees")) {
+            std::string detail;
+            for (int i = 1; i <= f.m; ++i) {
+                const int d = degrees->coordinates[f.m-i];
+                if (i > 1) detail += "，";
+                detail += "f" + std::to_string(i) + "=" + (d < 0 ? "零多项式" : std::to_string(d));
+            }
+            add("coordinate_degrees", "坐标代数次数", std::to_string(f.m) + " 个坐标", detail);
         }
         if (wants(metrics,"max_degree") || wants(metrics,"min_degree")) {
-            int max_d = -2, min_d = f.n + 1; U max_b = 0, min_b = 0;
-            if (wants(metrics,"max_degree")) for (int i = 0; i < f.m; ++i) { U b = U(1) << i; int d = degree(session.anf(b)); if (d > max_d) { max_d = d; max_b = b; } }
-            if (wants(metrics,"min_degree")) for (U b = 1; b < M; ++b) { int d = degree(session.anf(b)); if (d < min_d) { min_d = d; min_b = b; } }
-            add("max_degree", "最大代数次数", max_d < 0 ? "零多项式" : std::to_string(max_d), "分量掩码 " + hex_fixed(max_b, f.m));
-            add("min_degree", "最小代数次数", min_d < 0 ? "零多项式" : std::to_string(min_d), "分量掩码 " + hex_fixed(min_b, f.m));
+            const int max_d = degrees->maximum, min_d = degrees->minimum;
+            add("max_degree", "最大代数次数", max_d < 0 ? "零多项式" : std::to_string(max_d), "分量掩码 " + hex_fixed(degrees->max_bit, f.m));
+            std::string detail = "按各次 ANF 系数的秩计算全部非零分量的最小次数";
+            if (!extended && wants(metrics,"min_degree")) {
+                // Retain the small-input detail displayed by previous releases.
+                for (U b = 1; b < M; ++b) if (degree(session.anf(b)) == min_d) {
+                    detail = "分量掩码 " + hex_fixed(b, f.m);
+                    break;
+                }
+            }
+            add("min_degree", "最小代数次数", min_d < 0 ? "零多项式" : std::to_string(min_d), detail);
         }
         if (wants(metrics,"ai")) {
-            if (f.n > 8 || f.m > 6) add("ai", "代数免疫阶 AI", "超出范围", "精确求解上限 n≤8、m≤6");
+            if (f.n > 8 || f.m > 6) {
+                if (degrees->minimum <= 0) add("ai", "代数免疫阶 AI", "0", "存在常数分量");
+                else if (degrees->minimum == 1) add("ai", "代数免疫阶 AI", "1", "存在仿射分量，且没有常数分量");
+                else add("ai", "代数免疫阶 AI", "超出范围", "一般函数精确求解上限 n≤8、m≤6");
+            }
             else { int best = f.n + 1; U best_b = 0; for (U b = 1; b < M; ++b) { int ai = component_ai(component(f,b),f.n); if (ai < best) { best = ai; best_b = b; } if (best == 0) break; } add("ai", "代数免疫阶 AI", std::to_string(best), "最弱分量掩码 " + hex_fixed(best_b,f.m)); }
         }
         bool need_nl = wants(metrics,"nonlinearity") || wants(metrics,"bent") || wants(metrics,"almost_optimal") || wants(metrics,"ab");
         bool need_res = wants(metrics,"resiliency");
         bool need_linear = wants(metrics,"linearity") || wants(metrics,"linear_bias") || wants(metrics,"linear_probability");
-        if (need_nl || need_res || need_linear) {
+        if (extended && (need_nl || need_res)) {
+            const auto stats = spectrum_stats(f, need_res);
+            const int nl = int(N)/2 - stats.peak/2;
+            const int order = std::min(f.n-f.m, stats.order-1);
+            const int threshold = int(N)/2 - (1 << (f.n/2));
+            const bool bent = !(f.n & 1) && f.m <= f.n/2 && stats.peak == (1 << (f.n/2));
+            const std::string detail = "统计全部 " + std::to_string(M-1) + " 个非零输出分量";
+            add("nonlinearity","向量非线性度",std::to_string(nl),detail);
+            add("resiliency","弹性阶",order<0?"不具备0阶弹性":std::to_string(order),detail);
+            add("bent","多输出 Bent",bent?"满足":"不满足",detail);
+            add("almost_optimal","几乎最优非线性度",nl >= threshold ? "满足" : "不满足","门槛 " + std::to_string(threshold));
+        } else if (need_nl || need_res || need_linear) {
             int peak = 0, linear_peak = -1, first_nonzero_weight = f.n + 1;
             U peak_a = 0, peak_b = 0, linear_a = 1, linear_b = 1;
             for (U b = 1; b < M; ++b) {
@@ -543,7 +801,6 @@ int wmain(int argc, wchar_t** argv) {
             add("ab","AB 判定",yes?"满足":"不满足","要求奇数维方阵、APN 且达到指定非线性度");
         }
         if (output.empty()) output = input.parent_path() / L"vbf_output";
-        if ((want_ddt || want_lat) && std::uint64_t(N)*M > 131072) throw std::runtime_error("完整 DDT/LAT 超过 131072 个单元上限；可只选摘要指标。");
         auto files = export_results(f,session,output,want_ddt,want_lat);
         std::string joined = "["; for (size_t i = 0; i < results.size(); ++i) { if (i) joined += ','; joined += result_json(results[i]); } joined += ']';
         std::cout << "{\"ok\":true,\"input\":{\"name\":" << json_string(utf8(input.filename().wstring())) << ",\"n\":" << f.n << ",\"m\":" << f.m << ",\"kind\":" << json_string(kind) << ",\"transposed\":" << (effective_transpose?"true":"false") << ",\"permutation\":" << (f.permutation()?"true":"false") << "},\"files\":" << paths_json(files) << ",\"results\":" << joined << "}\n";

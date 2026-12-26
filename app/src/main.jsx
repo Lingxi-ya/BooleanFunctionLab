@@ -1,12 +1,24 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useRef, useState } from 'react'
+import { droppedPaths, useRecognition, FormatNote, PasteSwitch } from './InputPreview'
+import { SaveLocation, ReportActions, useSaveLocation } from './SaveLocation.jsx'
 import { createRoot } from 'react-dom/client'
-import MultiOutput from './MultiOutput.jsx'
+import MultiOutput, { groups as vectorGroups } from './MultiOutput.jsx'
+import MSpace from './MSpace.jsx'
+import FormatGuide from './FormatGuide.jsx'
+import MetricGuide from './MetricGuide.jsx'
 import './styles.css'
 
+const maxVariables = 26
 const metricGroups = [
   { title: '基础性质', subtitle: '快速了解函数结构', items: [
     ['balance', '平衡性', '输出 0 / 1 是否均匀'],
     ['degree', '代数次数', 'ANF 的最高次数'],
+    ['anf_terms', 'ANF 项数', '合并同类项后按次数统计，包含常数项'],
+    ['essential', '实质变量数', '实际影响输出的变量及其下标'],
+    ['symmetric', '对称性', '相同输入重量是否对应相同输出'],
+    ['self_dual', '自对偶性', '互补输入的输出是否总是互补']
+  ] },
+  { title: '非线性性质', subtitle: '非线性度与谱形态', items: [
     ['nonlinearity', '非线性度', '到仿射函数的最短距离'],
     ['bent', 'Bent 判定', '检查最大非线性度'],
     ['plateaued', 'Plateaued 分类', '判断谱值形态']
@@ -23,20 +35,22 @@ const metricGroups = [
     ['autocorr_dist', '自相关值分布', '次数统计与绝对值极值']
   ] },
   { title: '代数安全', subtitle: '精确算法有规模限制', items: [
-    ['ai', '代数免疫阶 AI', 'GF(2) 线性系统求解'],
-    ['fai', '快速代数免疫阶 FAI', '小规模穷举与剪枝']
+    ['ai', '代数免疫阶 AI', '一般函数 n≤12，常数和仿射函数可更高'],
+    ['fai', '快速代数免疫阶 FAI', '一般函数 n≤6，常数和仿射函数可更高']
   ] },
   { title: '函数变换', subtitle: '可选的高级功能', items: [
     ['ea', 'EA 变换', '给定可逆矩阵与仿射参数，计算变换后已选指标']
   ] }
 ]
 
+const metricTitles = new Map(metricGroups.flatMap(group => group.items.map(([id, title]) => [id, title])))
 const initialSelected = new Set(['balance', 'degree', 'nonlinearity'])
 
 function Icon({ name, size = 20 }) {
   const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' }
   const shapes = {
     upload: <><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></>,
+    book: <><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></>,
     file: <><path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M14 3v5h5M8 13h8M8 17h6"/></>,
     folder: <><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3V7Z"/></>,
     play: <path d="m8 5 11 7-11 7V5Z"/>,
@@ -104,7 +118,7 @@ function Distribution({ counts, total }) {
 
 function ResultCard({ result }) {
   return <section className="result-card">
-    <div className="result-head"><div className="result-icon"><Icon name="chart" size={18} /></div><span>{result.title}</span></div>
+    <div className="result-head"><div className="result-icon"><Icon name="chart" size={18} /></div><span>{result.title === result.id ? metricTitles.get(result.id) || result.title : result.title}</span></div>
     <div className="result-value">{result.value}</div>
     {result.detail && <p className="result-detail">{result.detail}</p>}
     <Distribution counts={result.counts} total={result.countTotal} />
@@ -117,7 +131,7 @@ function ResultCard({ result }) {
   </section>
 }
 
-function SingleOutput() {
+function SingleOutput({ onCount, onGuide, onMetrics }) {
   const [mode, setMode] = useState('single')
   const [files, setFiles] = useState(['', ''])
   const [kind, setKind] = useState('auto')
@@ -128,20 +142,32 @@ function SingleOutput() {
   const [eaAlpha, setEaAlpha] = useState('')
   const [eaBeta, setEaBeta] = useState('')
   const [eaEpsilon, setEaEpsilon] = useState('0')
-  const [outputDir, setOutputDir] = useState('')
+  const location = useSaveLocation('scalar')
+  const outputDir = location.folder
   const [selected, setSelected] = useState(initialSelected)
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const resultRef = useRef(null)
 
-  const selectedCount = mode === 'cross' ? (selected.has('crosscorr_dist') ? 1 : 0) : selected.size
-  const canRun = Boolean(files[0] && (mode === 'single' || files[1])) && !running
-  const allIds = useMemo(() => metricGroups.flatMap(group => group.items.map(item => item[0])), [])
+  const allIds = metricGroups.flatMap(group => group.items.map(item => item[0]))
+  const activeIds = mode === 'cross' ? ['crosscorr_dist'].filter(id => selected.has(id)) : allIds.filter(id => selected.has(id))
+  const selectedCount = activeIds.length
+  const [paste, setPaste] = useState(false)
+  const [texts, setTexts] = useState(['', ''])
+  const source = i => paste ? {text:texts[i]} : {input:files[i]}
+  const options = {kind:mode === 'cross' ? 'auto' : kind, radix, n:n || undefined}
+  const first = useRecognition({...options, ...source(0)})
+  const second = useRecognition(mode === 'cross' ? {...options, ...source(1)} : {})
+  const mismatch = first?.n && second?.n && first.n !== second.n
+  const canRun = location.ready && first?.ok && (mode === 'single' || second?.ok) && !mismatch && !running
+  const unavailable = result?.results?.filter(item => item.value === '超出范围').map(item => item.title) || []
 
   function changeMode(next) {
     setMode(next)
     setFiles(['', ''])
+    setTexts(['', ''])
+    setRadix('auto')
     setKind('auto')
     setN('')
     setResult(null)
@@ -152,8 +178,8 @@ function SingleOutput() {
     setSelected(current => { const next = new Set(current); next.has(id) ? next.delete(id) : next.add(id); return next })
   }
   function acceptPaths(paths, target) {
-    const clean = paths.filter(Boolean).filter(p => p.toLowerCase().endsWith('.txt'))
-    if (clean.length !== paths.length) { setError('只能拖入 TXT 文本文件。'); return }
+    const clean = paths.filter(Boolean)
+    if (!clean.length) return
     if (mode === 'single') { setKind('auto'); setRadix('auto'); setN('') }
     setFiles(current => {
       const next = [...current]
@@ -164,26 +190,38 @@ function SingleOutput() {
     setError('')
     setResult(null)
   }
-  function acceptDropFiles(fileObjects, target) {
-    const paths = fileObjects.map(file => window.bfDesktop.pathForFile(file))
-    acceptPaths(paths, target)
-  }
-  async function browse(target) {
-    const paths = await window.bfDesktop.pickFiles(mode === 'cross' && !files[0] && target === 0 ? 2 : 1)
-    if (paths?.length) acceptPaths(paths, target)
+  async function importFiles(target, dropped) {
+    if (running) return
+    const pair = mode === 'cross'
+    try {
+      const paths = dropped
+        ? await droppedPaths(dropped, pair ? 2 : 1)
+        : await window.bfDesktop.pickFiles(pair && !files[0] && target === 0 ? 2 : 1)
+      if (paths?.length) acceptPaths(paths, target)
+    } catch (e) {
+      setFiles(current => current.map((path, i) => i === target || dropped?.length > 1 ? '' : path))
+      setResult(null)
+      setError(e.message || '无法导入文件。')
+    }
   }
   async function run() {
     if (!canRun) return
+    if (n && (!Number.isInteger(+n) || +n < 1 || +n > maxVariables)) {
+      setError('变量数须为 1 至 ' + maxVariables + ' 的整数，也可以留空。'); return
+    }
+    if (activeIds.includes('pc') && (!Number.isInteger(+pcK) || +pcK < 1 || +pcK > Number(n || maxVariables))) {
+      setError('扩散阶数 k 须为 1 至 n 的整数。'); return
+    }
     setRunning(true)
     setError('')
     setResult(null)
     try {
       const response = await window.bfDesktop.run({
-        input: files[0], input2: mode === 'cross' ? files[1] : '',
-        kind: mode === 'cross' ? 'truth' : kind,
+        ...source(0), input2: !paste && mode === 'cross' ? files[1] : undefined,
+        text2: paste && mode === 'cross' ? texts[1] : undefined, kind:options.kind,
         radix, n: n ? Number(n) : undefined, pcK: Number(pcK),
         outputDir, eaRows, eaAlpha, eaBeta, eaEpsilon,
-        metrics: mode === 'cross' ? (selected.has('crosscorr_dist') ? ['crosscorr_dist'] : []) : [...selected]
+        metrics: activeIds
       })
       if (!response?.ok) throw new Error(response?.error || '计算失败')
       setResult(response)
@@ -197,55 +235,96 @@ function SingleOutput() {
       <div className="content-wrap">
         <header className="page-header"><div><div className="page-kicker">BOOLEAN FUNCTION ANALYSIS</div><h1>单输出布尔函数安全性分析</h1><p>导入真值表或代数正规型，按需选择指标，获得可追溯的计算结果。</p></div><div className="header-decoration">Σ<span>f(x)</span></div></header>
 
-        <div className="step-line"><span className="step-number">01</span><div><h2>导入函数</h2><p>拖入 TXT 文件，或从电脑中选择</p></div></div>
+        <div className="step-line"><span className="step-number">01</span><div><h2>导入函数</h2><p>选择文件、拖放或粘贴，导入后可核对格式和位数</p></div></div>
         <section className="surface input-surface">
           <div className="mode-switch"><button className={mode === 'single' ? 'active' : ''} onClick={() => changeMode('single')}>单函数分析</button><button className={mode === 'cross' ? 'active' : ''} onClick={() => changeMode('cross')}>双函数互相关</button></div>
+          <PasteSwitch onGuide={onGuide} paste={paste} toggle={() => { setPaste(!paste); setResult(null); setError('') }} />
           <div className={`drop-grid ${mode === 'cross' ? 'two' : ''}`}>
-            <FileDrop index={mode === 'cross' ? '函数 f' : 'TXT 文件'} title="拖入真值表或 ANF 文件" subtitle="支持二进制、十六进制真值表及代数正规型" filePath={files[0]} onFiles={v => acceptDropFiles(v, 0)} onBrowse={() => browse(0)} />
-            {mode === 'cross' && <FileDrop index="函数 g" title="拖入第二份真值表" subtitle="进制和长度必须与函数 f 一致" filePath={files[1]} onFiles={v => acceptDropFiles(v, 1)} onBrowse={() => browse(1)} />}
+            {paste ? (mode === 'cross' ? ['f','g'] : ['f']).map((id,i) =>
+              <textarea key={id} className="function-text" aria-label={'函数 ' + id} value={texts[i]}
+                placeholder={'函数 ' + id + '　例如 0110 或 x₁ ⊕ x₂'}
+                onChange={e => { const next = [...texts]; next[i] = e.target.value; setTexts(next); setError(''); setResult(null) }} />) : <>
+            <FileDrop index={mode === 'cross' ? '函数 f' : '函数文件'} title="拖入真值表或 ANF 文件" subtitle="支持二进制、十六进制真值表及代数正规型" filePath={files[0]} onFiles={v => importFiles(0, v)} onBrowse={() => importFiles(0)} />
+            {mode === 'cross' && <FileDrop index="函数 g" title="拖入第二份函数" subtitle="与函数 f 变量数相同，格式可不同" filePath={files[1]} onFiles={v => importFiles(1, v)} onBrowse={() => importFiles(1)} />}
+            </>}
           </div>
+          <FormatNote info={first} title={mode === 'cross' && 'f'}/>
+          <FormatNote info={second} title="g"/>
+          {mismatch && <div className="format-note invalid">两个函数的变量数不一致。</div>}
           <div className="options-grid">
             {mode === 'single' && <label><span>输入类型</span><select value={kind} onChange={e => setKind(e.target.value)}><option value="auto">自动识别</option><option value="truth">真值表</option><option value="anf">代数正规型</option></select></label>}
             <label><span>真值表进制</span><select value={radix} onChange={e => setRadix(e.target.value)}><option value="auto">自动识别</option><option value="bin">二进制</option><option value="hex">十六进制</option></select></label>
-            {mode === 'single' && <label><span>变量数 n <em>可选</em></span><input type="number" min="1" max="20" placeholder="自动推断" value={n} onChange={e => setN(e.target.value)} /></label>}
-            <label><span>保存位置 <em>可选</em></span><button className="output-picker" onClick={async () => { const p = await window.bfDesktop.pickOutput(); if (p) setOutputDir(p) }}><Icon name="folder" size={17}/><span>{outputDir ? shortName(outputDir) : '默认源文件旁'}</span></button></label>
+            <label><span>变量数 n <em>可选</em></span><input type="number" min="1" max={maxVariables} placeholder="自动推断" value={n} onChange={e => setN(e.target.value)} /></label>
           </div>
+          <SaveLocation location={location} paste={paste} disabled={running}/>
           <div className="helper-line"><Icon name="info" size={16}/><span>仅由 0 / 1 构成的内容默认按二进制读取；若为十六进制，请加 0x 前缀或在上方指定。</span></div>
         </section>
 
-        <div className="step-line metrics-step"><span className="step-number">02</span><div><h2>选择需要的指标</h2><p>只计算已勾选的项目；真值表与 ANF 文本始终生成</p></div><div className="selection-actions"><span>已选 {selectedCount} 项</span>{mode === 'single' && <><button onClick={() => setSelected(new Set(allIds))}>全选</button><button onClick={() => setSelected(new Set())}>清空</button></>}</div></div>
-        {mode === 'cross' ? <section className="surface cross-surface"><MetricCard item={['crosscorr_dist', '互相关值分布', '统计所有互相关值的次数、绝对值最大与最小']} selected={selected.has('crosscorr_dist')} onToggle={toggle} /><p>双文件模式只处理两份进制和长度一致的真值表；两个导出文件对应函数 f。</p></section> : <div className="metric-groups">{metricGroups.map(group => <section className="surface metric-group" key={group.title}><div className="group-head"><div><h3>{group.title}</h3><p>{group.subtitle}</p></div><span>{group.items.length} 项</span></div><div className="metric-grid">{group.items.map(item => <MetricCard key={item[0]} item={item} selected={selected.has(item[0])} onToggle={toggle} />)}</div>{group.title === '扩散与雪崩' && selected.has('pc') && <label className="pc-input">扩散阶数 k <input type="number" min="1" max="20" value={pcK} onChange={e => setPcK(e.target.value)} /></label>}{group.title === '函数变换' && selected.has('ea') && <div className="ea-options"><p>留空使用单位矩阵与零向量；矩阵行用英文逗号分隔，例如 n=3 时 100,010,001。</p><label>矩阵 A<input value={eaRows} onChange={e => setEaRows(e.target.value)} placeholder="默认单位矩阵" /></label><label>输入平移 α<input value={eaAlpha} onChange={e => setEaAlpha(e.target.value)} placeholder="默认全 0" /></label><label>输出线性项 β<input value={eaBeta} onChange={e => setEaBeta(e.target.value)} placeholder="默认全 0" /></label><label>常数项 ε<select value={eaEpsilon} onChange={e => setEaEpsilon(e.target.value)}><option value="0">0</option><option value="1">1</option></select></label></div>}</section>)}</div>}
+        <div className="step-line metrics-step"><span className="step-number">02</span><div><h2>选择需要的指标</h2><p>{mode === 'cross' ? '双文件互相关支持到 ' + maxVariables + ' 元' : '常规指标支持到 ' + maxVariables + ' 元，AI 和 FAI 另有限制。超过 20 元仅导出真值表。'}</p></div><div className="selection-actions"><button type="button" onClick={onMetrics}>指标说明</button><span>已选 {selectedCount} 项</span>{mode === 'single' && <><button onClick={() => setSelected(new Set(allIds))}>全选</button><button onClick={() => setSelected(new Set())}>清空</button></>}</div></div>
+        {mode === 'cross' ? <section className="surface cross-surface"><MetricCard item={['crosscorr_dist', '互相关值分布', '统计所有互相关值的次数、绝对值最大与最小']} selected={selected.has('crosscorr_dist')} onToggle={toggle} /><p>两份函数的变量数须一致。标准化文件只导出函数 f。</p></section> : <div className="metric-groups">{metricGroups.map(group => <section className="surface metric-group" key={group.title}><div className="group-head"><div><h3>{group.title}</h3><p>{group.subtitle}</p></div><span>{group.items.length} 项</span></div><div className="metric-grid">{group.items.map(item => <MetricCard key={item[0]} item={item} selected={selected.has(item[0])} onToggle={toggle} />)}</div>{group.title === '扩散与雪崩' && selected.has('pc') && <label className="pc-input">扩散阶数 k <input type="number" min="1" max={n || maxVariables} value={pcK} onChange={e => setPcK(e.target.value)} /></label>}{group.title === '函数变换' && selected.has('ea') && <div className="ea-options"><p>留空使用单位矩阵与零向量；矩阵行用英文逗号分隔，例如 n=3 时 100,010,001。</p><label>矩阵 A<input value={eaRows} onChange={e => setEaRows(e.target.value)} placeholder="默认单位矩阵" /></label><label>输入平移 α<input value={eaAlpha} onChange={e => setEaAlpha(e.target.value)} placeholder="默认全 0" /></label><label>输出线性项 β<input value={eaBeta} onChange={e => setEaBeta(e.target.value)} placeholder="默认全 0" /></label><label>常数项 ε<select value={eaEpsilon} onChange={e => setEaEpsilon(e.target.value)}><option value="0">0</option><option value="1">1</option></select></label></div>}</section>)}</div>}
 
         <div className="action-bar"><div><strong>准备就绪</strong><p>计算结果与标准化 TXT 将保存在本地。</p></div><button className="run-button" disabled={!canRun} onClick={run}>{running ? <span className="spinner" /> : <Icon name="play" size={18} />}{running ? '正在计算…' : '开始分析'}<Icon name="arrow" size={18}/></button></div>
         {error && <div className="error-banner"><Icon name="info" size={18}/><span>{error}</span><button onClick={() => setError('')}><Icon name="close" size={16}/></button></div>}
 
         <div ref={resultRef} />
         {result && <section className="result-section"><div className="step-line"><span className="step-number done"><Icon name="check" size={17}/></span><div><h2>分析结果</h2><p>{result.inputs?.map(i => `${i.name} · ${i.n} 元`).join('  /  ')}</p></div></div>
-          <div className="result-banner"><div><Icon name="check" size={20}/></div><span>计算完成</span><small>所有结果均由本地 C++ 引擎生成</small></div>
-          <div className="results-grid">{result.results?.length ? result.results.map((item, index) => <ResultCard result={item} key={item.id + index} />) : <div className="empty-results">未选择指标；已完成真值表与 ANF 转换。</div>}</div>
+          <div className="result-banner"><div><Icon name={unavailable.length ? 'info' : 'check'} size={20}/></div><span>{unavailable.length ? '部分指标超出范围' : '计算完成'}</span><small>{unavailable.length ? '未计算：' + unavailable.join('、') : result.inputs?.[0]?.n > 20 ? '已导出真值表，超过 20 元不生成 ANF 文本' : '所有结果均由本地 C++ 引擎生成'}</small></div>
+          <div className="results-grid">{result.results?.length ? result.results.map((item, index) => <ResultCard result={item} key={item.id + index} />) : <div className="empty-results">未选择指标，已导出规范化文件。</div>}</div>
           {result.transformedResults?.length > 0 && <><div className="step-line transformed-step"><span className="step-number">EA</span><div><h2>变换后的指标</h2><p>仅重新计算已勾选的指标，便于与原函数比较。</p></div></div><div className="results-grid">{result.transformedResults.map((item, index) => <ResultCard result={item} key={item.id + index} />)}</div></>}
+          <ReportActions result={result} mode="scalar"/>
           <div className="exports surface"><div className="exports-heading"><Icon name="folder" size={19}/><div><strong>已生成的结果文件</strong><p>点击文件可在系统中打开</p></div></div><div className="export-list">{result.files?.map((file, index) => <button key={index} onClick={() => window.bfDesktop.openOutput(file)}><Icon name="file" size={17}/><span>{shortName(file)}</span><Icon name="arrow" size={16}/></button>)}</div></div>
         </section>}
+        {result?.files?.[0] && <button className="browse-button" onClick={() => onCount(result.files[0])}>用已导出的真值表计算 M 子空间 →</button>}
         <footer className="page-footer">布尔函数安全性分析 · 所有文件仅在此设备上处理</footer>
       </div>
     </main>
 }
 
 function App() {
-  const [page, setPage] = useState('single')
-  return <div className="shell">
+  const [modulePage, setModulePage] = useState('single')
+  const [guide, setGuide] = useState('')
+  const page = guide || modulePage
+  const lastScroll = useRef(0)
+  const openGuide = () => showHelp('formats')
+  const openMetrics = () => showHelp('metrics')
+  function showHelp(topic) {
+    if (!guide) lastScroll.current = window.scrollY
+    setGuide(topic)
+    window.scrollTo(0, 0)
+  }
+  function setPage(next) {
+    const scroll = guide && next === modulePage ? lastScroll.current : 0
+    setGuide('')
+    setModulePage(next)
+    requestAnimationFrame(() => window.scrollTo(0, scroll))
+  }
+  const [transfer, setTransfer] = useState(null)
+  const [counting, setCounting] = useState(false)
+  function openCounter(input) {
+    if (!counting) setTransfer({ input })
+    setPage('mspace')
+    window.scrollTo(0, 0)
+  }
+  return <div className={guide ? 'shell guide-open' : 'shell'}>
     <aside className="sidebar">
       <div className="brand"><div className="brand-logo">ƒ</div><div><strong>布尔函数实验室</strong><small>Security Analysis Studio</small></div></div>
-      <div className="nav-section-label">分析类型</div>
-      <nav className="sidebar-nav" aria-label="分析类型">
+      <div className="nav-section-label">工作台</div>
+      <nav className="sidebar-nav" aria-label="工作台">
         <button type="button" className={`nav-item ${page === 'single' ? 'active' : ''}`} aria-current={page === 'single' ? 'page' : undefined} onClick={() => setPage('single')}><Icon name="chart" size={18}/><span>单输出布尔函数</span>{page === 'single' && <span className="nav-active-dot" />}</button>
         <button type="button" className={`nav-item ${page === 'multi' ? 'active' : ''}`} aria-current={page === 'multi' ? 'page' : undefined} onClick={() => setPage('multi')}><Icon name="spark" size={18}/><span>多输出布尔函数</span>{page === 'multi' && <span className="nav-active-dot" />}</button>
+        <button type="button" className={`nav-item ${page === 'mspace' ? 'active' : ''}`} aria-current={page === 'mspace' ? 'page' : undefined} onClick={() => setPage('mspace')}><Icon name="chart" size={18}/><span>M 子空间计数{counting && ' · 运行中'}</span>{page === 'mspace' && <span className="nav-active-dot" />}</button>
+        <button type="button" className={guide === 'formats' ? 'nav-item active' : 'nav-item'} aria-current={guide === 'formats' ? 'page' : undefined} onClick={openGuide}><Icon name="book" size={18}/><span>输入格式说明</span>{guide === 'formats' && <span className="nav-active-dot" />}</button>
+        <button type="button" className={guide === 'metrics' ? 'nav-item active' : 'nav-item'} aria-current={guide === 'metrics' ? 'page' : undefined} onClick={openMetrics}><Icon name="info" size={18}/><span>指标说明</span>{guide === 'metrics' && <span className="nav-active-dot" />}</button>
       </nav>
       <div className="sidebar-space" />
       <div className="sidebar-note"><div className="sidebar-note-icon"><Icon name="spark" size={18}/></div><strong>本地计算</strong><p>输入、转换、计算与导出全部在本机完成。</p></div>
       <div className="sidebar-footer"><span className="online-dot" /> 本地 C++ 计算引擎</div>
     </aside>
-    {page === 'single' ? <SingleOutput /> : <MultiOutput />}
+    {modulePage === 'single' && <SingleOutput onGuide={openGuide} onMetrics={openMetrics} onCount={openCounter} />}
+    {modulePage === 'multi' && <MultiOutput onGuide={openGuide} onMetrics={openMetrics} />}
+    <MSpace visible={page === 'mspace'} onGuide={openGuide} FileDrop={FileDrop} transfer={transfer} busy={counting} setBusy={setCounting} />
+    {guide === 'formats' && <FormatGuide origin={modulePage} onBack={() => setPage(modulePage)} />}
+    {guide === 'metrics' && <MetricGuide origin={modulePage} scalarGroups={metricGroups} vectorGroups={vectorGroups} onBack={() => setPage(modulePage)} />}
   </div>
 }
 

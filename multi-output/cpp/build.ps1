@@ -1,4 +1,14 @@
 $ErrorActionPreference = 'Stop'
+# The counter already requires MinGW-w64. Reuse its C++ compiler when available.
+if (Get-Command g++.exe -ErrorAction SilentlyContinue) {
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        New-Item -ItemType Directory -Path build -Force | Out-Null
+        g++.exe -std=c++20 -O2 -static -municode -finput-charset=UTF-8 -fexec-charset=UTF-8 vbf_core.cpp -o build/vbf-core.exe
+        if ($LASTEXITCODE) { throw "MinGW-w64 C++ build failed." }
+    } finally { Pop-Location }
+    return
+}
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio Installer (vswhere.exe) was not found.' }
 $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

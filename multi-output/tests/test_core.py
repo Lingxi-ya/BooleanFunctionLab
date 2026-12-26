@@ -96,6 +96,119 @@ class CoreTests(unittest.TestCase):
     def results(self, data):
         return {item["id"]: item for item in data["results"]}
 
+    def test_coordinate_balance_does_not_imply_balance(self):
+        data = self.run_core([0, 3, 0, 3], 2, 2,
+                             ["balance", "image_size", "fibers", "fixed_points", "coordinate_weights"])
+        res = self.results(data)
+        self.assertEqual(res["balance"]["value"], "不满足")
+        self.assertEqual(res["coordinate_weights"]["value"], "2/2 平衡")
+        self.assertEqual(res["image_size"]["value"], "2")
+        self.assertEqual(res["fibers"]["detail"], "0 个原像的输出有 2 个，2 个原像的输出有 2 个")
+        self.assertEqual(res["fixed_points"]["value"], "2")
+
+    def test_coordinate_order_and_zero(self):
+        data = self.run_core([0, 0, 0, 4, 2, 2, 2, 6], 3, 3,
+                             ["coordinate_weights", "coordinate_degrees"])
+        r = self.results(data)
+        self.assertEqual(r["coordinate_weights"]["detail"], "f1=2，f2=4，f3=0")
+        self.assertEqual(r["coordinate_degrees"]["detail"], "f1=2，f2=1，f3=零多项式")
+
+    def test_extended_inputs_and_bounds(self):
+        metrics = ["balance", "image_size", "fibers", "coordinate_weights",
+                   "coordinate_degrees", "max_degree", "fixed_points", "min_degree"]
+        data = self.run_core(range(65536), 16, 16, metrics)
+        self.assertTrue(data["ok"], data)
+        r = self.results(data)
+        self.assertTrue(data["input"]["permutation"])
+        self.assertEqual(r["image_size"]["value"], "65536")
+        self.assertEqual(r["fixed_points"]["value"], "65536")
+        self.assertEqual(r["max_degree"]["value"], "1")
+        self.assertEqual(r["min_degree"]["value"], "1")
+        self.assertEqual(r["coordinate_weights"]["value"], "16/16 平衡")
+        anf = next(p for p in data["files"] if Path(p).name == "ANF.txt")
+        done = subprocess.run([str(CORE), "--input", anf, "--metrics", "fixed_points"],
+                              capture_output=True, encoding="utf-8", check=True)
+        self.assertEqual(self.results(json.loads(done.stdout))["fixed_points"]["value"], "65536")
+        rect = self.run_core([i % 512 for i in range(8192)], 13, 9, metrics, transpose=True)
+        self.assertEqual(self.results(rect)["fixed_points"]["value"], "不适用")
+        self.assertEqual(self.results(rect)["fibers"]["detail"], "16 个原像的输出有 512 个")
+        self.assertTrue(self.run_core([0] * 131072, 17, 1, ["balance"])["ok"])
+        self.assertFalse(self.run_core([0, 1], 27, 1, ["balance"])["ok"])
+        self.assertFalse(self.run_core([0] * 8192, 13, 1, lat=True)["ok"])
+
+    def test_extended_degree_cancellations(self):
+        for n, m in [(4, 3), (9, 9), (13, 3)]:
+            # Each coordinate shares the same quadratic part. All pairs
+            # cancel it. A repeated coordinate then introduces a zero sum.
+            values = [((x & ((1 << m)-1)) ^ (((1 << m)-1) if x & 3 == 3 else 0))
+                      for x in range(1 << n)]
+            metrics = ["max_degree", "min_degree", "coordinate_degrees", "ai"]
+            r = self.results(self.run_core(values, n, m, metrics))
+            self.assertEqual(r["max_degree"]["value"], "2")
+            self.assertEqual(r["min_degree"]["value"], "1")
+            self.assertEqual(r["ai"]["value"], "1")
+            duplicate = [(y & ~1) | ((y >> 1) & 1) for y in values]
+            r = self.results(self.run_core(duplicate, n, m, metrics))
+            self.assertEqual(r["min_degree"]["value"], "零多项式")
+            self.assertEqual(r["ai"]["value"], "0")
+
+    def test_extended_spectrum_against_small_direct_reference(self):
+        # Repeat an arbitrary 4-input truth table on a larger domain.
+        rng = random.Random(1422)
+        for m in (2, 4):
+            base = [rng.randrange(1 << m) for _ in range(16)]
+            ref = []
+            for b in range(1, 1 << m):
+                for a in range(16):
+                    total = sum(1 - 2*parity((x & a)) if parity(y & b) == 0 else
+                                2*parity((x & a)) - 1 for x, y in enumerate(base))
+                    if total:
+                        ref.append((abs(total), a.bit_count()))
+            r = self.results(self.run_core(base * 512, 13, m,
+                ["nonlinearity", "resiliency", "bent", "almost_optimal"]))
+            self.assertEqual(int(r["nonlinearity"]["value"]), 4096 - max(ref)[0]*256)
+            order = min(w for _, w in ref)-1
+            self.assertEqual(r["resiliency"]["value"], str(order) if order >= 0 else "不具备0阶弹性")
+            self.assertEqual(r["bent"]["value"], "不满足")
+
+    def test_tiled_transform_known_single_coordinate(self):
+        n = 19
+        values = [int((x & 3) == 3) for x in range(1 << n)]
+        r = self.results(self.run_core(values, n, 1, ["nonlinearity", "resiliency", "bent", "almost_optimal"]))
+        self.assertEqual(r["nonlinearity"]["value"], str(1 << (n-2)))
+        self.assertEqual(r["resiliency"]["value"], "不具备0阶弹性")
+        self.assertEqual(r["bent"]["value"], "不满足")
+        self.assertEqual(r["almost_optimal"]["value"], "不满足")
+
+    def test_large_readback_and_chunk_boundaries(self):
+        n, m = 17, 9
+        values = [x & 511 for x in range(1 << n)]
+        ids = ["balance", "image_size", "min_degree", "max_degree", "coordinate_weights"]
+        split = self.run_core(values, n, m, ids)
+        self.assertEqual(len(split["files"]), 1)
+        exported = Path(split["files"][0])
+        self.assertEqual(exported.name, "Truth_table_hex.txt")
+        expected = "".join(f"{i:03X}\n" for i in values)
+        self.assertEqual(exported.read_bytes(), expected.encode())
+        transposed = self.run_core(values, n, m, ids, transpose=True)
+        self.assertEqual(split["results"], transposed["results"])
+        source = self.folder / "contiguous.txt"
+        for text in ["0x" + expected.replace("\n", ""), expected, expected.replace("\n", ",0x").removesuffix("0x")]:
+            source.write_text(text, encoding="utf-8-sig")
+            p = subprocess.run([str(CORE), "--input", str(source), "--n", str(n), "--m", str(m),
+                                "--metrics", ",".join(ids)], capture_output=True, check=True)
+            self.assertEqual(json.loads(p.stdout)["results"], split["results"])
+
+    def test_limits_and_invalid_words(self):
+        source = self.folder / "test.txt"
+        for sample in ["000 001 002", "000 200", "000 00", "0x 001", "000001 002003"]:
+            source.write_text(sample, encoding="utf8")
+            p = subprocess.run([str(CORE), "--input", str(source), "--m", "9"], capture_output=True)
+            self.assertFalse(json.loads(p.stdout)["ok"])
+        source.write_text("n=27; m=1\nf1=x1", encoding="utf8")
+        p = subprocess.run([str(CORE), "--input", str(source)], capture_output=True)
+        self.assertFalse(json.loads(p.stdout)["ok"])
+
     def test_present_tables_and_indicators(self):
         metrics = ["balance", "max_degree", "min_degree", "nonlinearity", "resiliency",
                    "diff_uniformity", "diff_probability", "diff_deviation", "diff_stddev",

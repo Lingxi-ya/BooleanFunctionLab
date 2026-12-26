@@ -1,17 +1,25 @@
 {
   "name": "boolean-function-lab",
-  "version": "2.1.0",
+  "version": "2.2.0-preview.10",
   "private": true,
-  "description": "单输出与多输出布尔函数安全性指标分析",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lingxi-ya/BooleanFunctionLab.git"
+  },
+  "description": "WebView2 布尔函数实验室",
   "author": "Boolean Function Lab",
   "main": "electron/main.cjs",
   "scripts": {
     "dev:web": "vite --host 127.0.0.1",
-    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "dev": "powershell.exe -NoProfile -File webview/build.ps1 -NoPack -Run",
+    "dev:electron": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build:web": "vite build",
-    "dist:win": "pnpm build:web && electron-builder --win portable --x64"
+    "dist:win": "powershell.exe -NoProfile -File webview/build.ps1",
+    "dist:electron": "pnpm build:web && electron-builder --win portable --x64"
   },
   "dependencies": {
+    "exceljs": "4.4.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
@@ -27,17 +35,46 @@
     "appId": "cn.booleanfunction.lab",
     "productName": "布尔函数安全性分析",
     "electronDist": "node_modules/electron/dist",
-    "directories": { "output": "../dist" },
-    "files": ["dist/**/*", "electron/**/*", "package.json"],
+    "directories": {
+      "output": "../dist"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "../cpp/build/bf-core.exe", "to": "bin/bf-core.exe" },
-      { "from": "../multi-output/cpp/build/vbf-core.exe", "to": "bin/vbf-core.exe" }
+      {
+        "from": "../LICENSE",
+        "to": "licenses/BooleanFunctionLab.txt"
+      },
+      {
+        "from": "../mspace/build/mspace.exe",
+        "to": "bin/mspace.exe"
+      },
+      {
+        "from": "../cpp/build/bf-core.exe",
+        "to": "bin/bf-core.exe"
+      },
+      {
+        "from": "../multi-output/cpp/build/vbf-core.exe",
+        "to": "bin/vbf-core.exe"
+      }
     ],
     "win": {
       "icon": "build/icon.ico",
-      "target": [{ "target": "portable", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "artifactName": "BooleanFunctionLab-${version}-portable.exe"
     },
-    "portable": { "artifactName": "BooleanFunctionLab-${version}-portable.exe" }
+    "portable": {
+      "artifactName": "BooleanFunctionLab-${version}-portable.exe"
+    }
   }
 }

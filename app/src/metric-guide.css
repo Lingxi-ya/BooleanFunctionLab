@@ -1,0 +1,29 @@
+.reference-scope { margin:18px 0 12px; padding:13px 16px; display:flex; gap:12px; align-items:baseline; font-size:13px; color:#245b59; line-height:1.7; background:#e5f5f2; border-radius:10px }
+.reference-scope strong { flex:none; color:#08675e }
+.reference-symbols { padding:14px 18px; font-size:13px; color:#30495f }
+.reference-symbols summary { cursor:pointer; font-weight:600 }
+.reference-symbols summary span { margin-left:16px; font-weight:400; color:#50697e; line-height:1.7 }
+.reference-symbols p { line-height:1.8 }
+.symbol-row { display:grid; grid-template-columns:100px 1fr 1fr; align-items:center; gap:14px; border-top:1px solid #e7edf1; padding:6px 0; line-height:1.65 }
+.reference-tools { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:12px; padding:16px 0 12px; background:#f4f6fa; font-size:13px; color:#53697b }
+.reference-tools input,.reference-tools select { min-width:0; border:1px solid #d4e0e8; border-radius:9px; height:38px; padding:0 12px; font:inherit; color:#213952; background:white }
+.reference-tools input { flex:1 }
+.reference-tools select { width:175px }
+.reference-tools input:focus, .reference-tools select:focus { outline:2px solid #189d90 }
+.metric-guide h2 { margin:14px 0 12px }
+.reference-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin-bottom:24px }
+.reference-item { padding:18px 20px; min-width:0 }
+.reference-item header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px }
+.reference-item h3 { font-size:15px; margin:0; color:#18334b }
+.reference-item header span { color:#106459; background:#e7f6f3; border-radius:6px; padding:5px 8px; font-size:12px; line-height:1.45 }
+.metric-equation { color:#143a58; font:17px/1.8 "Cambria Math","Times New Roman","Microsoft YaHei",serif; overflow-wrap:anywhere; white-space:pre-wrap; user-select:text }
+.metric-equation sup,.metric-equation sub { font-size:.73em; line-height:0 }
+.reference-item .metric-equation { padding:10px 12px; margin:10px 0; border-radius:8px; background:#f3f7fb }
+.reference-item .reference-note { font-size:12px; color:#586c80 }
+.reference-top { display:block; margin:auto }
+@media(max-width:1180px) {
+  .reference-list { grid-template-columns:1fr }
+  .reference-symbols summary span { display:block; margin:6px 0 0 }
+  .reference-scope { display:block }
+  .reference-scope strong { display:block }
+}

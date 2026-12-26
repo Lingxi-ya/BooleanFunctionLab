@@ -1,12 +1,18 @@
 # Boolean Function Lab · 布尔函数实验室
 
-在 Windows 上导入布尔函数，核对输入格式，按需计算指标，并将结果保存为 Excel、TXT 或 JSON 报告。支持单输出、多输出和 M 子空间计数，数据在本机处理。
+[![Windows CI](https://github.com/Lingxi-ya/BooleanFunctionLab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lingxi-ya/BooleanFunctionLab/actions/workflows/ci.yml) · [MIT 许可证](LICENSE) · Windows x64 · WebView2
 
-> **项目来源**　本项目基于 [WEveboy](https://github.com/WEveboy) 的 [Boolean_Function_Analysis](https://github.com/WEveboy/Boolean_Function_Analysis) 优化而来。我们从 [上游提交 `33f61bd`](https://github.com/WEveboy/Boolean_Function_Analysis/tree/33f61bd2a55b60856df5ecbfe53fbab805700504) 出发，扩展了输入识别、计算规模和报告导出，将 M 子空间计数集成到桌面界面，并将主界面迁移到 WebView2。本仓库由 [Lingxi-ya](https://github.com/Lingxi-ya) 独立维护。
+导入真值表或代数正规型，分析单输出和多输出布尔函数，统计 M 子空间。输入和计算留在本机，结果可导出为 Excel、TXT 或 JSON。
 
-**当前状态**　这里提供项目说明、使用示例和来源记录。上游没有标注开源许可证，本仓库暂未分发修改版源码或 Windows 程序。以下操作说明对应本地 WebView2 预览版 `2.2.0-preview.10`。
+**[下载 Windows x64 便携版](https://github.com/Lingxi-ya/BooleanFunctionLab/releases/download/v2.2.0-preview.10/BooleanFunctionLab-2.2.0-preview.10-WebView2.exe)**　[版本说明与 SHA-256](https://github.com/Lingxi-ya/BooleanFunctionLab/releases/tag/v2.2.0-preview.10)　[使用指南](docs/USER_GUIDE.md)　[输入示例](examples/README.md)
 
-[快速试用](#第一次使用) · [使用范围](#使用范围) · [输入与导出指南](docs/guide.md) · [贡献者与致谢](#贡献者与致谢)
+> **项目来源**　经原作者 [WEveboy](https://github.com/WEveboy) 授权，本项目在 [Boolean_Function_Analysis](https://github.com/WEveboy/Boolean_Function_Analysis) 的基础上优化并以 MIT 许可证发布。我们扩展了输入识别和计算范围，集成了 M 子空间计数、Excel 导出和保存目录记忆，并把桌面界面迁移至 WebView2。[查看贡献者与上游版本](#贡献者与致谢)
+
+![WebView2 版单输出分析界面，左侧可切换多输出、M 子空间计数与两类说明页](docs/images/webview2.png)
+
+## 运行环境
+
+当前版本为 **2.2.0-preview.10**。下载约 1.43 MiB 的便携 EXE 后，双击即可启动。需要 Windows x64、.NET Framework 4.8 系列和 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。程序未做代码签名，可对照发布页的 `SHA256SUMS.txt` 核对文件。
 
 ## 第一次使用
 
@@ -36,9 +42,31 @@
 
 输入规模上限不保证每一项计算都能在给定的时间和内存内完成。建议先用小样例核对进制、位序和变量数。
 
-## 反馈问题
+## 从源码启动
 
-如果你已在使用该预览版，请在 [Issues](https://github.com/Lingxi-ya/BooleanFunctionLab/issues) 提供版本、复现步骤、最小示例和预期结果。请使用可公开的测试数据，移除截图和报告中的个人路径。
+请先安装 MinGW-w64 x64（GCC、G++ 和 OpenMP）、Node.js 22 或 24、pnpm 11 或 12、.NET Framework 4.8 系列和 WebView2 Runtime。确认 `gcc` 和 `g++` 可从 PowerShell 调用。首次构建会获取固定版本的 WebView2 SDK。
+
+```powershell
+git clone https://github.com/Lingxi-ya/BooleanFunctionLab.git
+cd BooleanFunctionLab
+./cpp/build.ps1
+./multi-output/cpp/build.ps1
+./mspace/build.ps1
+cd app
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+如需便携版，请安装 NSIS 3，在 `app` 目录执行 `pnpm dist:win`。生成的 EXE 位于仓库根目录的 `dist/webview-preview10/`。共享运行时需由系统提供。更多信息见[开发与测试](docs/DEVELOPMENT.md)。
+
+## 文档导航
+
+| 主题 | 入口 |
+| --- | --- |
+| 输入格式、文件选择与导出 | [操作示例](docs/guide.md) · [完整格式](docs/INPUT_FORMATS.md) |
+| 指标和边界 | [单输出](docs/SCALAR_RANGE.md) · [多输出](docs/VECTOR_RANGE.md) · [结构指标](docs/STRUCTURE_METRICS.md) |
+| 构建和回归测试 | [开发指南](docs/DEVELOPMENT.md) · [WebView2 验证](docs/WEBVIEW2.md) |
+| 报告问题或提交修改 | [贡献指南](CONTRIBUTING.md) |
 
 ## 贡献者与致谢
 
@@ -47,4 +75,8 @@
 | [WEveboy](https://github.com/WEveboy) | 原项目作者。开发了上游的单输出、多输出分析工具，提供了本项目优化所依托的计算引擎、桌面界面和测试基础。 |
 | [Lingxi-ya](https://github.com/Lingxi-ya) | 本仓库维护者，负责后续功能规划、优化、整合与验证。 |
 
-感谢 WEveboy 公开原项目。引用本项目时，请一并注明[原项目](https://github.com/WEveboy/Boolean_Function_Analysis)和本仓库使用的版本。上游作者的署名用于说明工作来源，后续修改由本仓库维护者负责。
+本项目的基线为 [WEveboy/Boolean_Function_Analysis 的 `33f61bd` 提交](https://github.com/WEveboy/Boolean_Function_Analysis/tree/33f61bd2a55b60856df5ecbfe53fbab805700504)。保留的上游文件历史可通过提交信息中的 `Upstream-commit` 链接追溯。后续版本由 Lingxi-ya 独立维护。Codex 协助代码整理、测试和文档编写。
+
+## 许可证
+
+本仓库采用 [MIT 许可证](LICENSE)，保留 WEveboy 和 Lingxi-ya 的版权声明。第三方组件按各自的许可条款分发。

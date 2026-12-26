@@ -1,0 +1,47 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '11.25.0'
+      - name: Install dependencies from lockfile
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+      - name: Compile all three engines
+        run: |
+          ./cpp/build.ps1
+          ./multi-output/cpp/build.ps1
+          ./mspace/build.ps1
+      - name: Single-output regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Multi-output regression tests
+        run: python -m unittest discover -s multi-output/tests -v
+      - name: Test imports, reports and counting
+        run: node --test tests/format-guide.test.cjs tests/formats.test.cjs tests/metrics-reports.test.cjs tests/mspace.test.cjs tests/save-excel.test.cjs
+      - name: Build the WebView2 application
+        run: ./app/webview/build.ps1 -NoPack

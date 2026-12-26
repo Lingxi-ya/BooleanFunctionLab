@@ -1,0 +1,37 @@
+.guide-open > .main-content:not(.format-guide), .guide-open > .multi-page { display:none }
+.guide-link, .guide-back, .format-guide button {
+  font-size:13px; border:0; color:#08766d; background:transparent;
+  padding:6px 9px; border-radius:7px; font-weight:600;
+}
+.paste-switch button.guide-link { margin-left:auto; color:#08766d; border:0; background:transparent }
+.format-guide button:hover, .guide-link:hover, .paste-switch .guide-link:hover { background:#e3f4f1 }
+.format-guide button:focus-visible, .guide-link:focus-visible { outline:2px solid #1b897c; outline-offset:2px }
+.format-guide .page-header { margin-bottom:22px }
+.format-guide .page-header p, .format-guide section p, .guide-notes dd {
+  color:#52667c; font-size:13px; line-height:1.7; margin:0;
+}
+.guide-topics { display:flex; gap:8px; flex-wrap:wrap; border-bottom:1px solid #dae3eb }
+.guide-topics button { position:relative; color:#52667c; padding:12px 18px; border-radius:8px 8px 0 0; font-size:14px }
+.guide-topics button[aria-pressed=true] { color:#08766d }
+.guide-topics button[aria-pressed=true]::after {
+  content:""; position:absolute; bottom:-1px; left:0; right:0; height:3px; background:#129e91; border-radius:3px;
+}
+.format-guide h2 { font-size:18px; color:#182f46; margin:24px 0 8px }
+.format-guide .guide-intro { margin-bottom:16px }
+.guide-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+.guide-example { padding:16px 20px 18px; min-width:0 }
+.guide-example-head, .guide-example-head button { display:flex; align-items:center; gap:6px }
+.guide-example-head { justify-content:space-between }
+.guide-example-head h3 { font-size:15px; margin:0; color:#213952 }
+.guide-example-head button { font-size:12px; white-space:nowrap }
+.guide-example pre { background:#f3f7fb; color:#183e5a; border-radius:8px; margin:10px 0; padding:12px 14px; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text }
+.guide-example code { font:15px/1.5 Consolas,monospace }
+.guide-notes { margin:14px 0 0; padding:2px 20px }
+.guide-notes div { padding:14px 0; display:grid; grid-template-columns:155px 1fr; gap:14px; align-items:baseline }
+.guide-notes div+div { border-top:1px solid #e8edf2 }
+.guide-notes dt { color:#233a53; font-size:13px; font-weight:600 }
+@media(max-width:920px) {
+  .guide-grid, .guide-notes div { grid-template-columns:1fr }
+  .guide-notes div { gap:4px }
+  .sidebar-nav { flex-wrap:wrap }
+}

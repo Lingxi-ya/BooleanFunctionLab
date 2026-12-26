@@ -21,6 +21,9 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+constexpr int max_variables = 26;
+constexpr int anf_export_limit = 20;
+constexpr int max_file_mib = 128;
 
 static std::string utf8(const std::wstring& s) {
     if (s.empty()) return {};
@@ -45,8 +48,13 @@ static std::string json_string(std::string_view s) {
     }
     return out + '"';
 }
-static std::string normalize_text(const std::string& input) {
+static std::string normalize_text(std::string input) {
     if (input.empty()) return {};
+    // Large binary and hexadecimal files usually need only ASCII whitespace removal.
+    if (std::all_of(input.begin(), input.end(), [](unsigned char c){ return c < 128; })) {
+        input.erase(std::remove_if(input.begin(), input.end(), [](unsigned char c){ return c <= 32; }), input.end());
+        return input;
+    }
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), int(input.size()), nullptr, 0);
     if (!length) throw std::runtime_error("TXT 文件必须使用有效的 UTF-8 编码。");
     std::wstring wide(size_t(length), L'\0');
@@ -74,25 +82,21 @@ struct FunctionData {
     int n = 0;
     std::vector<uint8_t> truth;
     std::vector<uint8_t> anf;
-    std::vector<uint64_t> packed_truth;
     std::string kind;
     std::string radix;
     fs::path source;
 };
-static void pack_truth(FunctionData& f) {
-    f.packed_truth.assign((f.truth.size() + 63) / 64, 0);
-    for (size_t i = 0; i < f.truth.size(); ++i) if (f.truth[i]) f.packed_truth[i / 64] |= uint64_t(1) << (i % 64);
-}
 
 static std::string read_utf8(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("无法读取文件：" + utf8(path.wstring()));
     in.seekg(0, std::ios::end);
     auto size = in.tellg();
-    if (size < 0 || size > 8 * 1024 * 1024) throw std::runtime_error("TXT 文件过大，最大支持 8 MB。");
+    if (size < 0 || size > max_file_mib * 1024 * 1024) throw std::runtime_error("TXT 文件过大，最大支持 " + std::to_string(max_file_mib) + " MiB。");
     in.seekg(0);
     std::string data(size_t(size), '\0');
     in.read(data.data(), size);
+    if (!in) throw std::runtime_error("读取 TXT 文件失败。");
     if (data.size() >= 3 && uint8_t(data[0]) == 0xEF && uint8_t(data[1]) == 0xBB && uint8_t(data[2]) == 0xBF)
         data.erase(0, 3);
     return data;
@@ -131,6 +135,9 @@ static FunctionData parse_truth(const fs::path& path, std::string clean, const s
     }
     if (clean.empty()) throw std::runtime_error("真值表 TXT 为空。");
     FunctionData f; f.kind = "truth"; f.radix = radix; f.source = path;
+    const size_t width = radix == "hex" ? 4 : 1;
+    if (clean.size() > (size_t(1) << max_variables) / width) throw std::runtime_error("单输出最多支持 " + std::to_string(max_variables) + " 元。");
+    f.truth.reserve(clean.size() * width);
     if (radix == "bin") {
         for (size_t i = 0; i < clean.size(); ++i) {
             if (clean[i] != '0' && clean[i] != '1')
@@ -147,17 +154,26 @@ static FunctionData parse_truth(const fs::path& path, std::string clean, const s
     } else throw std::runtime_error("不支持的进制。");
     if (!pow2(f.truth.size())) throw std::runtime_error("真值表展开后的长度必须为 2 的正整数次幂，当前为 " + std::to_string(f.truth.size()) + " 位。");
     f.n = bits_for_size(f.truth.size());
-    if (f.n > 20) throw std::runtime_error("当前最多支持 20 元布尔函数。");
     if (requested_n && requested_n != f.n) throw std::runtime_error("指定的 n 与真值表长度不一致，检测到 n=" + std::to_string(f.n) + "。");
-    f.anf = f.truth;
-    mobius(f.anf, f.n);
-    pack_truth(f);
+    if (f.n <= anf_export_limit) {
+        f.anf = f.truth;
+        mobius(f.anf, f.n);
+    }
     return f;
 }
 
 static FunctionData parse_anf(const fs::path& path, std::string clean, int requested_n) {
     const std::string xor_sign = "\xE2\x8A\x95";
-    for (size_t p = 0; (p = clean.find(xor_sign, p)) != std::string::npos;) clean.replace(p, xor_sign.size(), "+");
+    if (clean.find(xor_sign) != std::string::npos) {
+        size_t dst = 0;
+        for (size_t src = 0; src < clean.size();) {
+            if (clean[src] == xor_sign[0] && clean.compare(src, xor_sign.size(), xor_sign) == 0) {
+                clean[dst++] = '+';
+                src += xor_sign.size();
+            } else clean[dst++] = clean[src++];
+        }
+        clean.resize(dst);
+    }
     int header_n = 0;
     if (clean.rfind("n=", 0) == 0) {
         size_t semicolon = clean.find(';');
@@ -192,7 +208,9 @@ static FunctionData parse_anf(const fs::path& path, std::string clean, int reque
     }
     if (header_n && requested_n && header_n != requested_n) throw std::runtime_error("ANF 文件声明的 n 与界面指定值不同。");
     if (clean.empty()) throw std::runtime_error("ANF 表达式为空。");
-    std::vector<std::vector<int>> terms;
+    // Left-align term masks until the inferred variable count is known.
+    std::vector<uint32_t> terms;
+    bool constant = false;
     int max_index = 0;
     size_t start = 0;
     while (start < clean.size()) {
@@ -200,7 +218,7 @@ static FunctionData parse_anf(const fs::path& path, std::string clean, int reque
         if (end == std::string::npos) end = clean.size();
         if (end == start) throw std::runtime_error("ANF 中出现空项或连续加号。");
         std::string term = clean.substr(start, end - start);
-        std::vector<int> vars;
+        uint32_t mask = 0;
         if (term != "0" && term != "1") {
             size_t p = 0;
             while (p < term.size()) {
@@ -209,33 +227,30 @@ static FunctionData parse_anf(const fs::path& path, std::string clean, int reque
                 while (p < term.size() && std::isdigit((unsigned char)term[p])) ++p;
                 if (p == d) throw std::runtime_error("ANF 变量缺少下标：" + term);
                 int index = parse_positive(term.substr(d, p - d), "变量下标");
-                max_index = std::max(max_index, index); vars.push_back(index);
+                if (index > max_variables) throw std::runtime_error("ANF 变量下标超过 " + std::to_string(max_variables) + "。");
+                max_index = std::max(max_index, index);
+                mask |= uint32_t(1) << (max_variables - index);
                 if (p < term.size() && term[p] == '*') {
                     ++p;
                     if (p == term.size()) throw std::runtime_error("ANF 单项式末尾不能是乘号。");
                 }
             }
         }
-        if (term == "1") vars.push_back(-1);
-        terms.push_back(vars);
+        if (term == "1") constant = !constant;
+        if (mask) terms.push_back(mask);
         start = end + 1;
         if (end + 1 == clean.size()) throw std::runtime_error("ANF 表达式不能以加号结尾。");
     }
     int n = requested_n ? requested_n : header_n ? header_n : max_index;
     if (n == 0) throw std::runtime_error("常数 ANF 需要在文件中写 n=<值>; 或在界面指定 n。");
-    if (n > 20) throw std::runtime_error("当前最多支持 20 元布尔函数。");
+    if (n > max_variables) throw std::runtime_error("单输出最多支持 " + std::to_string(max_variables) + " 元。");
     if (max_index > n) throw std::runtime_error("ANF 变量下标超过 n。");
     FunctionData f; f.n = n; f.kind = "anf"; f.radix = "none"; f.source = path;
     f.anf.assign(size_t(1) << n, 0);
-    for (const auto& vars : terms) {
-        if (vars.empty()) continue;
-        uint32_t mask = 0;
-        for (int index : vars) if (index > 0) mask |= uint32_t(1) << (n - index);
-        f.anf[mask] ^= 1;
-    }
+    f.anf[0] = uint8_t(constant);
+    for (uint32_t mask : terms) f.anf[mask >> (max_variables - n)] ^= 1;
     f.truth = f.anf;
     mobius(f.truth, n);
-    pack_truth(f);
     return f;
 }
 
@@ -251,10 +266,10 @@ static FunctionData load_function(const fs::path& path, const std::string& force
     std::string kind = forced_kind == "auto" ? (truth_prefix ? "truth" : anf_hint ? "anf" : "truth") : forced_kind;
     if (kind == "anf") {
         if (truth_prefix) throw std::runtime_error("0b/0x 前缀是真值表格式，不能按 ANF 读取。");
-        return parse_anf(path, clean, n);
+        return parse_anf(path, std::move(clean), n);
     }
     if (anf_hint && !truth_prefix) throw std::runtime_error("文件含 ANF 语法，不能按真值表读取。");
-    return parse_truth(path, clean, forced_radix, n);
+    return parse_truth(path, std::move(clean), forced_radix, n);
 }
 
 static std::string format_anf(const FunctionData& f) {
@@ -301,7 +316,11 @@ static std::vector<fs::path> export_normalized(const FunctionData& f, const fs::
         for (uint8_t b : f.truth) bits += char('0' + b);
         bits += '\n';
         atomic_write(truth_path, bits); created.push_back(truth_path);
-        atomic_write(anf_path, "n=" + std::to_string(f.n) + ";\n" + format_anf(f) + "\n"); created.push_back(anf_path);
+        // Avoid sorting and formatting millions of monomials for large truth tables.
+        if (f.n <= anf_export_limit) {
+            atomic_write(anf_path, "n=" + std::to_string(f.n) + ";\n" + format_anf(f) + "\n");
+            created.push_back(anf_path);
+        }
     } catch (...) { for (const auto& path : created) { std::error_code ec; fs::remove(path, ec); } throw; }
     return created;
 }
@@ -311,9 +330,33 @@ template<typename T> static void fwht(std::vector<T>& a) {
         for (size_t i = 0; i < a.size(); i += len * 2)
             for (size_t j = 0; j < len; ++j) { T x = a[i+j], y = a[i+j+len]; a[i+j] = x+y; a[i+j+len] = x-y; }
 }
+struct AnfProfile {
+    int degree = -1;
+    uint32_t variables = 0, terms = 0;
+    std::vector<uint32_t> counts;
+    explicit AnfProfile(const FunctionData& f) : counts(f.n + 1) {
+        std::vector<uint8_t> computed;
+        if (f.anf.empty()) {
+            computed = f.truth;
+            mobius(computed, f.n);
+        }
+        const auto& coefficients = f.anf.empty() ? computed : f.anf;
+        for (uint32_t mask = 0; mask < coefficients.size(); ++mask) if (coefficients[mask]) {
+            const int d = pop(mask);
+            degree = std::max(degree, d);
+            variables |= mask;
+            ++terms;
+            ++counts[d];
+        }
+    }
+};
 class Session {
 public:
     explicit Session(const FunctionData& f): f(f) {}
+    const AnfProfile& profile() {
+        if (!profile_) profile_.emplace(f);
+        return *profile_;
+    }
     const std::vector<int32_t>& walsh() {
         if (!W) {
             std::vector<int32_t> a(f.truth.size());
@@ -337,17 +380,24 @@ public:
         }
         return *C;
     }
-    bool has_walsh() const { return W.has_value(); }
+    bool has_autocorr() const { return C.has_value(); }
+    void release_walsh() { W.reset(); }
     const FunctionData& f;
 private:
+    std::optional<AnfProfile> profile_;
     std::optional<std::vector<int32_t>> W, C;
 };
 
 static std::vector<int32_t> crosscorr(Session& sf, Session& sg) {
-    const auto& f = sf.walsh(); const auto& g = sg.walsh();
-    if (f.size() != g.size()) throw std::runtime_error("互相关输入长度不同。");
-    std::vector<int64_t> a(f.size());
-    for (size_t i = 0; i < f.size(); ++i) a[i] = int64_t(f[i]) * g[i];
+    std::vector<int64_t> a;
+    {
+        const auto& f = sf.walsh(); const auto& g = sg.walsh();
+        if (f.size() != g.size()) throw std::runtime_error("互相关输入长度不同。");
+        a.resize(f.size());
+        for (size_t i = 0; i < f.size(); ++i) a[i] = int64_t(f[i]) * g[i];
+    }
+    sf.release_walsh();
+    sg.release_walsh();
     fwht(a);
     std::vector<int32_t> out(a.size());
     for (size_t i = 0; i < a.size(); ++i) {
@@ -389,12 +439,14 @@ static FunctionData ea_transform(const FunctionData& f, const std::string& matri
     FunctionData out; out.n = f.n; out.kind = "truth"; out.radix = "bin";
     out.source = f.source.parent_path() / (f.source.stem().wstring() + L".ea.txt");
     out.truth.resize(f.truth.size());
+    // Consecutive x flip a suffix of bits. Precompute its contribution to xA.
+    std::vector<uint32_t> suffix(f.n);
+    for (int i = 0; i < f.n; ++i) suffix[i] = rows[f.n-1-i] ^ (i ? suffix[i-1] : 0);
+    uint32_t y = alpha;
     for (uint32_t x = 0; x < f.truth.size(); ++x) {
-        uint32_t y = alpha;
-        for (int i = 0; i < f.n; ++i) if (x & (uint32_t(1) << (f.n - i - 1))) y ^= rows[i];
+        if (x) y ^= suffix[std::countr_zero(x)];
         out.truth[x] = f.truth[y] ^ uint8_t(pop(x & beta) & 1) ^ uint8_t(epsilon);
     }
-    out.anf = out.truth; mobius(out.anf, out.n); pack_truth(out);
     return out;
 }
 
@@ -406,7 +458,8 @@ struct Distribution {
 static Distribution distribution(const std::vector<int32_t>& values, size_t start = 0) {
     Distribution d;
     for (size_t i = start; i < values.size(); ++i) {
-        int32_t v = values[i]; ++d.counts[v];
+        int32_t v = values[i];
+        if (start == 0) ++d.counts[v]; // The nonzero-lag view only needs extrema.
         uint32_t a = uint32_t(std::abs(int64_t(v)));
         if (a < d.min_abs) { d.min_abs = a; d.first_min = uint32_t(i); }
         if (a > d.max_abs) { d.max_abs = a; d.first_max = uint32_t(i); }
@@ -420,15 +473,8 @@ static int32_t autocorr_at(const FunctionData& f, uint32_t mask) {
     for (uint32_t x = 0; x < f.truth.size(); ++x) if (x < (x ^ mask)) sum += f.truth[x] == f.truth[x ^ mask] ? 2 : -2;
     return sum;
 }
-static int degree(const std::vector<uint8_t>& anf) {
-    int d = -1;
-    for (uint32_t i = 0; i < anf.size(); ++i) if (anf[i]) d = std::max(d, pop(i));
-    return d;
-}
 static uint32_t weight(const FunctionData& f) {
-    uint32_t out = 0;
-    for (uint64_t word : f.packed_truth) out += std::popcount(word);
-    return out;
+    return uint32_t(std::count(f.truth.begin(), f.truth.end(), uint8_t(1)));
 }
 static uint32_t max_abs(const std::vector<int32_t>& x) {
     uint32_t m = 0; for (int32_t a : x) m = std::max(m, uint32_t(std::abs(int64_t(a)))); return m;
@@ -441,13 +487,11 @@ static int correlation_order(const std::vector<int32_t>& w, int n) {
 static bool pc_k(Session& s, int k) {
     const auto& f = s.f; const size_t N = f.truth.size();
     if (k < 1 || k > f.n) throw std::runtime_error("PC(k) 的 k 必须在 1 到 n 之间。");
-    size_t count = 0;
-    for (uint32_t a = 1; a < N; ++a) if (pop(a) <= k) ++count;
-    if (s.has_walsh() || count > size_t(2 * f.n)) {
+    if (k == 1 && !s.has_autocorr()) {
+        for (int i = 0; i < f.n; ++i) if (autocorr_at(f, uint32_t(1) << i)) return false;
+    } else {
         const auto& c = s.autocorr();
         for (uint32_t a = 1; a < N; ++a) if (pop(a) <= k && c[a] != 0) return false;
-    } else {
-        for (uint32_t a = 1; a < N; ++a) if (pop(a) <= k && autocorr_at(f, a) != 0) return false;
     }
     return true;
 }
@@ -539,10 +583,71 @@ static std::string result_json(const Result& r, size_t max_counts = std::numeric
     return out + "}";
 }
 
+// Exact decimal sum. Each square is at most 2^52 for n <= 26, so adding
+// one term to the low limb cannot overflow, even before the carry.
+static std::string sum_squares(const std::vector<int32_t>& c) {
+    static_assert(max_variables <= 26);
+    constexpr uint64_t base = 1000000000000000000ULL;
+    uint64_t low = 0, high = 0;
+    for (int64_t v : c) {
+        low += uint64_t(v * v);
+        if (low >= base) { low -= base; ++high; }
+    }
+    if (!high) return std::to_string(low);
+    const auto digits = std::to_string(low);
+    return std::to_string(high) + std::string(18 - digits.size(), '0') + digits;
+}
+
 static Result calculate(const std::string& id, Session& s, int pc_k_value) {
     const auto& f = s.f; const int N = int(f.truth.size());
-    if (id == "balance") return {id, "平衡性", bool_cn(weight(f) * 2 == uint32_t(N)), "汉明重量 " + std::to_string(weight(f)) + " / " + std::to_string(N)};
-    if (id == "degree") { int d = degree(f.anf); return {id, "代数次数", d < 0 ? "未定义" : std::to_string(d), d < 0 ? "零多项式" : "通过快速 Möbius 变换得到的 ANF 计算"}; }
+    if (id == "balance") {
+        const auto w = weight(f);
+        return {id, "平衡性", bool_cn(w * 2 == uint32_t(N)), "汉明重量 " + std::to_string(w) + " / " + std::to_string(N)};
+    }
+    if (id == "degree") { int d = s.profile().degree; return {id, "代数次数", d < 0 ? "未定义" : std::to_string(d), d < 0 ? "零多项式" : "通过快速 Möbius 变换得到的 ANF 计算"}; }
+    if (id == "anf_terms") {
+        const auto& p = s.profile();
+        std::string details;
+        for (int d = 0; d <= f.n; ++d) if (p.counts[d]) {
+            if (!details.empty()) details += "，";
+            details += std::to_string(d) + " 次 " + std::to_string(p.counts[d]) + " 项";
+        }
+        return {id, "ANF 项数", std::to_string(p.terms), details.empty() ? "零多项式" : details};
+    }
+    if (id == "essential") {
+        const auto mask = s.profile().variables;
+        std::string vars;
+        for (int i = 1; i <= f.n; ++i) if (mask & (1u << (f.n - i))) {
+            if (!vars.empty()) vars += "，";
+            vars += "x" + std::to_string(i);
+        }
+        return {id, "实质变量数", std::to_string(pop(mask)), vars.empty() ? "常数函数" : vars};
+    }
+    if (id == "symmetric") {
+        std::vector<int> layers(f.n + 1, -1);
+        for (int x = 0; x < N; ++x) {
+            int& v = layers[pop(x)];
+            if (v >= 0 && v != f.truth[x])
+                return {id, "对称性", "不满足", "输入重量为 " + std::to_string(pop(x)) + " 时输出不唯一"};
+            v = f.truth[x];
+        }
+        std::string values;
+        for (int v : layers) values += char('0' + v);
+        return {id, "对称性", "满足", "按输入重量 0 至 n 排列的输出：" + values};
+    }
+    if (id == "self_dual") {
+        for (int x = 0; x < N/2; ++x) if (f.truth[x] == f.truth[N-1-x])
+            return {id, "自对偶性", "不满足", "真值表下标 " + std::to_string(x) + " 和 " + std::to_string(N-1-x) + " 的输出相同"};
+        return {id, "自对偶性", "满足", "互补输入的输出均互补"};
+    }
+    if ((id == "ai" && f.n > 12) || (id == "fai" && f.n > 6)) {
+        const int d = s.profile().degree;
+        if (d <= 1) {
+            if (id == "ai") return {id, "代数免疫阶 AI", d == 1 ? "1" : "0", "常数或仿射函数的精确值"};
+            if (d < 0) return {id, "快速代数免疫阶 FAI", "不适用", "不存在非零乘积 f·g"};
+            return {id, "快速代数免疫阶 FAI", std::to_string(d), "按本项目允许 g=1 的定义，常数 1 或非恒定仿射函数的精确值"};
+        }
+    }
     if (id == "nonlinearity") { int v = N/2 - int(max_abs(s.walsh()))/2; return {id, "非线性度", std::to_string(v), "根据 Walsh 谱的最大绝对值计算"}; }
     if (id == "walsh_dist") { Result r{id, "频谱次数分布", "已统计", "按带符号 Walsh 谱值计数"}; r.dist = distribution(s.walsh()); return r; }
     if (id == "correlation_immunity") return {id, "相关免疫阶", std::to_string(correlation_order(s.walsh(), f.n)), "检查非零低重量 Walsh 谱点"};
@@ -551,9 +656,14 @@ static Result calculate(const std::string& id, Session& s, int pc_k_value) {
     if (id == "plateaued") { int amplitude = 0; bool yes = true; int zero = 0; for (int32_t v : s.walsh()) { int a = std::abs(v); if (!a) { ++zero; continue; } if (!amplitude) amplitude = a; else if (amplitude != a) yes = false; } bool power = amplitude && !(amplitude & (amplitude - 1)); yes &= power; return {id, "Plateaued 分类", bool_cn(yes), yes ? "非零谱值绝对值=" + std::to_string(amplitude) + "；零谱点=" + std::to_string(zero) : "非零谱值不属于同一幅度"}; }
     if (id == "ai") { int v = algebraic_immunity(f); return {id, "代数免疫阶 AI", v < 0 ? "超出范围" : std::to_string(v), v < 0 ? "精确算法当前支持 n≤12" : "GF(2) 线性方程组精确求解"}; }
     if (id == "fai") { int v = fast_algebraic_immunity(f); return {id, "快速代数免疫阶 FAI", v == -1 ? "超出范围" : v == -2 ? "不适用" : std::to_string(v), v == -1 ? "精确算法当前支持 n≤6" : v == -2 ? "不存在非零乘积 f·g" : "按低次数 g 穷举，计算 deg(g)+deg(fg) 的最小值"}; }
-    if (id == "sac") { bool yes = true; for (int b = 0; b < f.n; ++b) if (autocorr_at(f, uint32_t(1) << b)) { yes = false; break; } return {id, "严格雪崩准则 SAC", bool_cn(yes), "仅计算 " + std::to_string(f.n) + " 个单比特差分"}; }
+    if (id == "sac") return {id, "严格雪崩准则 SAC", bool_cn(pc_k(s, 1)), "检查 " + std::to_string(f.n) + " 个单比特方向"};
     if (id == "pc") return {id, "扩散准则 PC(" + std::to_string(pc_k_value) + ")", bool_cn(pc_k(s, pc_k_value)), "检查重量不超过 k 的非零差分"};
-    if (id == "gac") { const auto& c = s.autocorr(); uint32_t delta = 0; uint64_t sigma = 0; for (size_t i = 0; i < c.size(); ++i) { if (i) delta = std::max(delta, uint32_t(std::abs(int64_t(c[i])))); sigma += uint64_t(int64_t(c[i]) * c[i]); } return {id, "全局雪崩特征 GAC", "Δ=" + std::to_string(delta), "σ=" + std::to_string(sigma) + "；Δ 仅看非零差分，σ 包含零差分"}; }
+    if (id == "gac") {
+        const auto& c = s.autocorr();
+        uint32_t delta = 0;
+        for (size_t i = 1; i < c.size(); ++i) delta = std::max(delta, uint32_t(std::abs(int64_t(c[i]))));
+        return {id, "全局雪崩特征 GAC", "Δ=" + std::to_string(delta), "σ=" + sum_squares(c) + "；Δ 仅看非零差分，σ 包含零差分"};
+    }
     if (id == "autocorr_dist") { const auto& c = s.autocorr(); Result r{id, "自相关值分布", "已统计", "包含零差分；附列非零差分绝对值极值"}; r.dist = distribution(c); if (c.size()>1) r.nonzero = distribution(c, 1); return r; }
     throw std::runtime_error("未知指标：" + id);
 }
@@ -607,32 +717,36 @@ int wmain(int argc, wchar_t** argv) {
         }
         bool ea_requested = metrics == "ea" || metrics.rfind("ea,", 0) == 0 || metrics.find(",ea,") != std::string::npos || (metrics.size() >= 3 && metrics.substr(metrics.size() - 3) == ",ea");
         if (ea_requested && functions.size() != 1) throw std::runtime_error("EA 变换仅适用于单函数模式。");
-        std::optional<FunctionData> transformed;
-        if (ea_requested) transformed = ea_transform(functions[0], ea_rows, ea_alpha, ea_beta, ea_epsilon);
         if (output.empty()) output = input.parent_path() / L"bf_output";
-        Session first(functions[0]);
-        std::optional<Session> second;
-        if (functions.size() == 2) second.emplace(functions[1]);
-        std::optional<Session> transformed_session;
-        if (transformed) transformed_session.emplace(*transformed);
         std::vector<Result> results;
         std::vector<Result> transformed_results;
+        std::vector<std::string> selected;
         std::istringstream stream(metrics);
         std::string id;
-        while (std::getline(stream, id, ',')) {
-            if (id.empty()) continue;
-            if (id == "crosscorr_dist") {
-                if (!second) throw std::runtime_error("互相关需要两份真值表。");
-                auto c = crosscorr(first, *second);
-                Result r{id, "互相关值分布", "已统计", "C_fg(a)=Σ(-1)^(f(x)⊕g(x⊕a))"};
-                r.dist = distribution(c); results.push_back(std::move(r));
-            } else if (id == "ea") {
-                if (!transformed) throw std::runtime_error("EA 变换未初始化。");
-                results.push_back({id, "EA 变换", "已计算", "已校验矩阵可逆；已勾选的其他指标会在变换后重新计算"});
-            } else {
-                if (second) throw std::runtime_error("双文件模式只支持互相关指标。");
-                results.push_back(calculate(id, first, pc_k_value));
-                if (transformed_session) transformed_results.push_back(calculate(id, *transformed_session, pc_k_value));
+        while (std::getline(stream, id, ',')) if (!id.empty()) selected.push_back(id);
+        if (functions.size() == 2) {
+            Session first(functions[0]), second(functions[1]);
+            for (const auto& metric : selected) {
+                if (metric != "crosscorr_dist") throw std::runtime_error("双文件模式只支持互相关指标。");
+                Result r{metric, "互相关值分布", "已统计", "C_fg(a)=Σ(-1)^(f(x)⊕g(x⊕a))"};
+                r.dist = distribution(crosscorr(first, second));
+                results.push_back(std::move(r));
+            }
+        } else {
+            // Drop the original session's large caches before analyzing the EA image.
+            auto analyze = [&](const FunctionData& f, std::vector<Result>& out, bool original) {
+                Session session(f);
+                for (const auto& metric : selected) {
+                    if (metric == "crosscorr_dist") throw std::runtime_error("互相关需要两份真值表。");
+                    if (metric == "ea") {
+                        if (original) out.push_back({metric, "EA 变换", "已计算", "已校验矩阵可逆；已勾选的其他指标会在变换后重新计算"});
+                    } else out.push_back(calculate(metric, session, pc_k_value));
+                }
+            };
+            analyze(functions[0], results, true);
+            if (ea_requested) {
+                auto transformed = ea_transform(functions[0], ea_rows, ea_alpha, ea_beta, ea_epsilon);
+                analyze(transformed, transformed_results, false);
             }
         }
         std::string inputs = "[";
